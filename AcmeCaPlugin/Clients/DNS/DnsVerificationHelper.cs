@@ -2,198 +2,207 @@
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
-using DnsClient;
 
 namespace Keyfactor.Extensions.CAPlugin.Acme.Clients.DNS
 {
+    /// <summary>What one DNS server answered for the challenge record.</summary>
+    public enum DnsCheckOutcome
+    {
+        /// <summary>The expected value was in the TXT answer.</summary>
+        Found,
+        /// <summary>The server answered, but without the expected value.</summary>
+        Absent,
+        /// <summary>The server gave no usable answer.</summary>
+        Error
+    }
+
+    /// <summary>One server's result in one verification attempt.</summary>
+    public sealed class DnsServerCheck
+    {
+        public DnsServerCheck(IPEndPoint server, DnsCheckOutcome outcome, string error = null)
+        {
+            Server = server;
+            Outcome = outcome;
+            Error = error;
+        }
+
+        public IPEndPoint Server { get; }
+        public DnsCheckOutcome Outcome { get; }
+        public string Error { get; }
+
+        public override string ToString() => $"{Server}={Outcome.ToString().ToLowerInvariant()}";
+    }
+
+    /// <summary>One verification attempt across all selected servers.</summary>
+    public sealed class DnsVerificationAttempt
+    {
+        public DnsVerificationAttempt(int number, IReadOnlyList<DnsServerCheck> checks, int required)
+        {
+            Number = number;
+            Checks = checks;
+            Required = required;
+        }
+
+        public int Number { get; }
+        public IReadOnlyList<DnsServerCheck> Checks { get; }
+        public int Required { get; }
+        public int FoundCount => Checks.Count(c => c.Outcome == DnsCheckOutcome.Found);
+        public bool Succeeded => FoundCount >= Required;
+
+        public string Summary => $"{FoundCount}/{Checks.Count} found (need {Required}): {string.Join(", ", Checks)}";
+    }
+
+    /// <summary>The result of waiting for a challenge record to become visible.</summary>
+    public sealed class DnsVerificationResult
+    {
+        public DnsVerificationResult(bool succeeded, IReadOnlyList<DnsVerificationAttempt> attempts)
+        {
+            Succeeded = succeeded;
+            Attempts = attempts;
+        }
+
+        public bool Succeeded { get; }
+        public IReadOnlyList<DnsVerificationAttempt> Attempts { get; }
+        public DnsVerificationAttempt LastAttempt => Attempts.Count > 0 ? Attempts[Attempts.Count - 1] : null;
+    }
+
     /// <summary>
-    /// Verifies DNS record propagation before submitting ACME challenges
+    /// Confirms that a challenge TXT record is visible in DNS before the challenge is submitted.
+    /// Every validator goes through this check; which servers are asked is decided by
+    /// <see cref="DnsServerSelector"/>.
     /// </summary>
     public class DnsVerificationHelper
     {
+        /// <summary>How many public resolvers must agree when no servers are configured.</summary>
+        public const int RequiredPublicResolvers = 3;
+
         private readonly ILogger _logger;
-        private readonly List<IPAddress> _dnsServers;
-        private readonly bool _usePrivateDns;
-        private const int MaxVerificationAttempts = 3;
-        private const int VerificationDelaySeconds = 10;
+        private readonly DnsServerSelection _selection;
+        private readonly int _attempts;
+        private readonly TimeSpan _interval;
+        private readonly IDnsQueryClient _dns;
 
-        /// <summary>
-        /// Creates a DNS verification helper.
-        /// </summary>
-        /// <param name="logger">Logger instance</param>
-        /// <param name="verificationServer">Optional DNS server IP for verification.
-        /// For private/local zones (e.g., .local), specify your authoritative DNS server.
-        /// Leave null/empty to use public DNS servers.</param>
-        public DnsVerificationHelper(ILogger logger, string verificationServer = null)
+        /// <param name="logger">Logger instance.</param>
+        /// <param name="selection">Servers to query.</param>
+        /// <param name="attempts">Maximum number of attempts (at least 1).</param>
+        /// <param name="interval">Wait between attempts.</param>
+        /// <param name="dns">DNS query client; tests pass a fake.</param>
+        public DnsVerificationHelper(ILogger logger, DnsServerSelection selection, int attempts, TimeSpan interval, IDnsQueryClient dns = null)
         {
-            _logger = logger;
-            _dnsServers = new List<IPAddress>();
-
-            // Check if a private DNS server was specified
-            if (!string.IsNullOrWhiteSpace(verificationServer) && IPAddress.TryParse(verificationServer, out var privateServer))
-            {
-                _usePrivateDns = true;
-                _dnsServers.Add(privateServer);
-                _logger.LogInformation("DNS verification will use private DNS server: {Server}", verificationServer);
-            }
-            else
-            {
-                _usePrivateDns = false;
-                // Use multiple public DNS servers for verification
-                _dnsServers = new List<IPAddress>
-                {
-                    IPAddress.Parse("8.8.8.8"),       // Google Primary
-                    IPAddress.Parse("8.8.4.4"),       // Google Secondary
-                    IPAddress.Parse("1.1.1.1"),       // Cloudflare Primary
-                    IPAddress.Parse("1.0.0.1"),       // Cloudflare Secondary
-                    IPAddress.Parse("208.67.222.222"), // OpenDNS
-                    IPAddress.Parse("9.9.9.9")        // Quad9
-                };
-            }
+            _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+            _selection = selection ?? throw new ArgumentNullException(nameof(selection));
+            if (_selection.Servers.Count == 0)
+                throw new ArgumentException("At least one DNS server is required.", nameof(selection));
+            _attempts = Math.Max(1, attempts);
+            _interval = interval < TimeSpan.Zero ? TimeSpan.Zero : interval;
+            _dns = dns ?? new DnsClientQueryClient();
         }
 
         /// <summary>
-        /// Waits for DNS TXT record to propagate across multiple DNS servers
+        /// Number of servers that must return the value: all of them when configured,
+        /// otherwise <see cref="RequiredPublicResolvers"/> (or all, if fewer are available).
         /// </summary>
-        /// <param name="recordName">DNS record name (e.g., _acme-challenge.example.com)</param>
-        /// <param name="expectedValue">Expected TXT record value</param>
-        /// <param name="minimumServers">Minimum number of DNS servers that must see the record (ignored for private DNS)</param>
-        /// <returns>True if record propagated successfully</returns>
-        public async Task<bool> WaitForDnsPropagationAsync(
+        public int RequiredServers => _selection.IsConfigured
+            ? _selection.Servers.Count
+            : Math.Min(RequiredPublicResolvers, _selection.Servers.Count);
+
+        /// <summary>
+        /// Polls the selected servers until the exact TXT value is visible on enough of them, or
+        /// the attempts run out.
+        /// </summary>
+        /// <param name="recordName">Record name (the CNAME-resolved target, if delegated).</param>
+        /// <param name="expectedValue">The exact challenge value (case-sensitive).</param>
+        /// <param name="budget">Enrollment time budget for the waits between attempts.</param>
+        /// <param name="onAttempt">Called after each attempt, for flow logging.</param>
+        public async Task<DnsVerificationResult> WaitForTxtRecordAsync(
             string recordName,
             string expectedValue,
-            int minimumServers = 3)
+            EnrollmentBudget budget,
+            Action<DnsVerificationAttempt> onAttempt = null,
+            CancellationToken cancellationToken = default)
         {
-            _logger.LogInformation("Waiting for DNS propagation of {RecordName}", recordName);
+            budget ??= EnrollmentBudget.Unlimited();
+            var attempts = new List<DnsVerificationAttempt>();
+            var required = RequiredServers;
 
-            // For private DNS, only require 1 server (the authoritative server)
-            var requiredServers = _usePrivateDns ? 1 : minimumServers;
+            _logger.LogInformation(
+                "Verifying TXT record {RecordName} on {Servers} (need {Required}, up to {Attempts} attempt(s) every {Interval}s)",
+                recordName, _selection.Description, required, _attempts, _interval.TotalSeconds);
 
-            for (int attempt = 1; attempt <= MaxVerificationAttempts; attempt++)
+            for (var number = 1; number <= _attempts; number++)
             {
-                var successCount = 0;
-                var results = new List<string>();
+                budget.EnsureRemaining($"DnsCheck:{recordName}#{number}");
 
-                foreach (var dnsServer in _dnsServers)
+                var checks = new List<DnsServerCheck>();
+                foreach (var server in _selection.Servers)
                 {
-                    try
-                    {
-                        var hasRecord = await CheckDnsRecordAsync(recordName, expectedValue, dnsServer);
-                        if (hasRecord)
-                        {
-                            successCount++;
-                            results.Add($"✓ {dnsServer}");
-                        }
-                        else
-                        {
-                            results.Add($"✗ {dnsServer}");
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning("DNS query failed for server {Server}: {Error}",
-                            dnsServer, ex.Message);
-                        results.Add($"? {dnsServer} (error)");
-                    }
+                    checks.Add(await CheckServerAsync(server, recordName, expectedValue, cancellationToken));
                 }
 
-                _logger.LogDebug("DNS verification attempt {Attempt}/{MaxAttempts}: {SuccessCount}/{TotalServers} servers confirmed record. Results: {Results}",
-                    attempt, MaxVerificationAttempts, successCount, _dnsServers.Count, string.Join(", ", results));
+                var attempt = new DnsVerificationAttempt(number, checks, required);
+                attempts.Add(attempt);
+                onAttempt?.Invoke(attempt);
 
-                if (successCount >= requiredServers)
+                _logger.LogDebug("DNS verification attempt {Attempt}/{MaxAttempts} for {RecordName}: {Summary}",
+                    number, _attempts, recordName, attempt.Summary);
+
+                if (attempt.Succeeded)
                 {
-                    _logger.LogInformation("DNS record propagated successfully! {SuccessCount}/{TotalServers} servers confirmed record after {Attempt} attempts",
-                        successCount, _dnsServers.Count, attempt);
-                    return true;
+                    _logger.LogInformation("TXT record {RecordName} verified after {Attempt} attempt(s): {Summary}",
+                        recordName, number, attempt.Summary);
+                    return new DnsVerificationResult(true, attempts);
                 }
 
-                if (attempt < MaxVerificationAttempts)
-                {
-                    _logger.LogDebug("Waiting {Delay} seconds before next DNS verification attempt...", VerificationDelaySeconds);
-                    await Task.Delay(TimeSpan.FromSeconds(VerificationDelaySeconds));
-                }
+                if (number < _attempts)
+                    await budget.DelayAsync(_interval, $"DnsCheck:{recordName}#{number + 1}", cancellationToken);
             }
 
-            _logger.LogWarning("DNS record did not propagate within {MaxAttempts} attempts ({TotalMinutes} minutes)",
-                MaxVerificationAttempts, MaxVerificationAttempts * VerificationDelaySeconds / 60);
-            return false;
+            var waited = _interval.TotalSeconds * (_attempts - 1);
+            _logger.LogWarning(
+                "TXT record {RecordName} was not visible after {Attempts} attempt(s) over {Seconds}s. Last result: {Summary}",
+                recordName, _attempts, waited, attempts[attempts.Count - 1].Summary);
+
+            return new DnsVerificationResult(false, attempts);
         }
 
-        /// <summary>
-        /// Checks if a specific DNS server has the expected TXT record
-        /// </summary>
-        private async Task<bool> CheckDnsRecordAsync(string recordName, string expectedValue, IPAddress dnsServer)
+        private async Task<DnsServerCheck> CheckServerAsync(IPEndPoint server, string recordName, string expectedValue, CancellationToken cancellationToken)
         {
-            var client = new LookupClient(dnsServer);
-
             try
             {
-                var result = await client.QueryAsync(recordName, QueryType.TXT);
+                var values = await _dns.QueryTxtAsync(server, recordName, cancellationToken);
 
-                if (result.Answers?.Any() != true)
-                {
-                    return false;
-                }
+                // ACME challenge values are base64url, so the comparison must be case-sensitive.
+                var found = values.Any(v => string.Equals(v, expectedValue, StringComparison.Ordinal));
 
-                var txtRecords = result.Answers
-                    .OfType<DnsClient.Protocol.TxtRecord>()
-                    .SelectMany(r => r.Text)
-                    .ToList();
+                _logger.LogTrace("DNS server {Server} returned {Count} TXT value(s) for {RecordName}; expected value found: {Found}",
+                    server, values.Count, recordName, found);
 
-                var hasExpectedValue = txtRecords.Any(txt =>
-                    string.Equals(txt, expectedValue, StringComparison.OrdinalIgnoreCase));
-
-                _logger.LogTrace("DNS server {Server} returned {Count} TXT records for {RecordName}. Expected: {Expected}, Found: {HasExpected}",
-                    dnsServer, txtRecords.Count, recordName, expectedValue, hasExpectedValue);
-
-                return hasExpectedValue;
+                return new DnsServerCheck(server, found ? DnsCheckOutcome.Found : DnsCheckOutcome.Absent);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
-                _logger.LogTrace("DNS query to {Server} failed: {Error}", dnsServer, ex.Message);
-                throw;
+                _logger.LogWarning("DNS query to {Server} for {RecordName} failed: {Error}", server, recordName, ex.Message);
+                return new DnsServerCheck(server, DnsCheckOutcome.Error, ex.Message);
             }
         }
 
         /// <summary>
-        /// Gets the authoritative DNS servers for a domain
+        /// Gets the authoritative DNS servers for a domain, using the system resolver. Used only
+        /// for diagnostics when public resolvers are in use.
         /// </summary>
         public async Task<List<IPAddress>> GetAuthoritativeDnsServersAsync(string domain)
         {
-            var authServers = new List<IPAddress>();
-
-            try
-            {
-                var client = new LookupClient();
-                var result = await client.QueryAsync(domain, QueryType.NS);
-
-                foreach (var nsRecord in result.Answers.OfType<DnsClient.Protocol.NsRecord>())
-                {
-                    try
-                    {
-                        var nsResult = await client.QueryAsync(nsRecord.NSDName, QueryType.A);
-                        authServers.AddRange(
-                            nsResult.Answers
-                                .OfType<DnsClient.Protocol.ARecord>()
-                                .Select(a => a.Address)
-                        );
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning("Failed to resolve NS record {NSName}: {Error}",
-                            nsRecord.NSDName, ex.Message);
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning("Failed to get authoritative DNS servers for {Domain}: {Error}",
-                    domain, ex.Message);
-            }
-
-            return authServers.Distinct().ToList();
+            var servers = await _dns.GetAuthoritativeServersAsync(domain);
+            if (servers.Count == 0)
+                _logger.LogDebug("No authoritative DNS servers found for {Domain}", domain);
+            return servers.ToList();
         }
     }
 }

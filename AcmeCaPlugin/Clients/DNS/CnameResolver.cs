@@ -6,7 +6,6 @@ using System.Linq;
 using System.Net;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
-using DnsClient;
 
 namespace Keyfactor.Extensions.CAPlugin.Acme.Clients.DNS
 {
@@ -31,7 +30,8 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Clients.DNS
     public class CnameResolver
     {
         private readonly ILogger _logger;
-        private readonly List<IPAddress> _dnsServers;
+        private readonly IReadOnlyList<IPEndPoint> _dnsServers;
+        private readonly IDnsQueryClient _dns;
 
         /// <summary>
         /// Maximum number of CNAME hops to follow before giving up. Guards against
@@ -43,26 +43,18 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Clients.DNS
         /// Creates a CNAME resolver.
         /// </summary>
         /// <param name="logger">Logger instance</param>
-        /// <param name="verificationServer">Optional DNS server IP to query. For private/internal
-        /// delegation zones, specify the authoritative DNS server. Leave null/empty to use public
-        /// DNS servers.</param>
-        public CnameResolver(ILogger logger, string verificationServer = null)
+        /// <param name="selection">DNS servers to query, chosen by <see cref="DnsServerSelector"/>
+        /// (the same servers used for TXT verification).</param>
+        /// <param name="dns">DNS query client; tests pass a fake.</param>
+        public CnameResolver(ILogger logger, DnsServerSelection selection, IDnsQueryClient dns = null)
         {
-            _logger = logger;
-            _dnsServers = new List<IPAddress>();
-
-            if (!string.IsNullOrWhiteSpace(verificationServer) && IPAddress.TryParse(verificationServer, out var privateServer))
-            {
-                _dnsServers.Add(privateServer);
-                _logger.LogInformation("CNAME resolution will use private DNS server: {Server}", verificationServer);
-            }
-            else
-            {
-                // Public recursive resolvers. Any one that answers is sufficient.
-                _dnsServers.Add(IPAddress.Parse("8.8.8.8"));       // Google
-                _dnsServers.Add(IPAddress.Parse("1.1.1.1"));       // Cloudflare
-                _dnsServers.Add(IPAddress.Parse("9.9.9.9"));       // Quad9
-            }
+            _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+            if (selection == null) throw new ArgumentNullException(nameof(selection));
+            if (selection.Servers.Count == 0)
+                throw new ArgumentException("At least one DNS server is required.", nameof(selection));
+            _dnsServers = selection.Servers;
+            _dns = dns ?? new DnsClientQueryClient();
+            _logger.LogDebug("CNAME resolution will use {Servers}", selection.Description);
         }
 
         /// <summary>
@@ -135,22 +127,8 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Clients.DNS
             {
                 try
                 {
-                    var client = new LookupClient(dnsServer);
-                    var result = await client.QueryAsync(name, QueryType.CNAME);
-
-                    // A recursive resolver may return the entire CNAME chain in one answer.
-                    // Take only the hop whose owner name matches the name we asked about so
-                    // that the caller walks the chain one deterministic step at a time.
-                    var cname = result.Answers
-                        .OfType<DnsClient.Protocol.CNameRecord>()
-                        .FirstOrDefault(r => string.Equals(
-                            Normalize(r.DomainName.Value), name, StringComparison.OrdinalIgnoreCase));
-
-                    if (cname != null)
-                        return cname.CanonicalName.Value;
-
-                    // Server answered but there is no CNAME at this name.
-                    return null;
+                    // Returns null when the server answered but there is no CNAME at this name.
+                    return await _dns.QueryCnameAsync(dnsServer, name);
                 }
                 catch (Exception ex)
                 {
@@ -171,12 +149,6 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Clients.DNS
         /// <summary>
         /// Normalizes a DNS name for comparison: strips a single trailing dot and lowercases.
         /// </summary>
-        private static string Normalize(string name)
-        {
-            if (string.IsNullOrEmpty(name))
-                return name;
-
-            return name.TrimEnd('.').ToLowerInvariant();
-        }
+        private static string Normalize(string name) => DnsNames.Normalize(name);
     }
 }

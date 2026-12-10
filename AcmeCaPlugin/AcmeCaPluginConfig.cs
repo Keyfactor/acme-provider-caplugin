@@ -63,7 +63,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
                 // DNS Propagation Settings
                 ["DnsPropagationDelaySeconds"] = new PropertyConfigInfo()
                 {
-                    Comments = "Time in seconds to wait after creating DNS records before checking propagation. Set to 0 to skip the delay.",
+                    Comments = "Fixed wait in seconds after creating DNS records, before checking that they are visible. With DNS verification polling this can usually be 0. Set to 0 to skip the delay.",
                     Hidden = false,
                     DefaultValue = "60",
                     Type = "Number"
@@ -72,10 +72,82 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
                 // DNS Verification Settings
                 ["DnsVerificationServer"] = new PropertyConfigInfo()
                 {
-                    Comments = "DNS server to use for verifying TXT record propagation. For private/local DNS zones, set this to your authoritative DNS server IP (e.g., 10.3.10.37). Leave empty to use public DNS servers (Google, Cloudflare, etc.).",
+                    Comments = "DNS server(s) used to verify challenge TXT records and resolve CNAME delegation. Comma-separated IPs, IP:port, [IPv6]:port or hostnames (e.g. 10.3.10.37, ns1.corp.local). When set, every server must return the record. Leave empty to use public resolvers (unless DnsVerificationMode is ConfiguredOnly).",
                     Hidden = false,
                     DefaultValue = "",
                     Type = "String"
+                },
+                ["DnsVerificationMode"] = new PropertyConfigInfo()
+                {
+                    Comments = "Auto: use DnsVerificationServer if set, otherwise public resolvers. ConfiguredOnly: use only DnsVerificationServer and never contact public resolvers (for restricted networks). Public: always use public resolvers.",
+                    Hidden = false,
+                    DefaultValue = "Auto",
+                    Type = "String"
+                },
+                ["DnsVerificationAttempts"] = new PropertyConfigInfo()
+                {
+                    Comments = "Maximum number of times to check that a challenge TXT record is visible before giving up.",
+                    Hidden = false,
+                    DefaultValue = EnrollmentSettings.DefaultDnsVerificationAttempts.ToString(),
+                    Type = "Number"
+                },
+                ["DnsVerificationIntervalSeconds"] = new PropertyConfigInfo()
+                {
+                    Comments = "Seconds between DNS verification checks.",
+                    Hidden = false,
+                    DefaultValue = EnrollmentSettings.DefaultDnsVerificationIntervalSeconds.ToString(),
+                    Type = "Number"
+                },
+                ["PostVerificationDelaySeconds"] = new PropertyConfigInfo()
+                {
+                    Comments = "Seconds to wait after the TXT record is confirmed visible, before asking the CA to validate. Gives the CA's resolvers time to see the record.",
+                    Hidden = false,
+                    DefaultValue = EnrollmentSettings.DefaultPostVerificationDelaySeconds.ToString(),
+                    Type = "Number"
+                },
+                ["DnsVerificationFailureAction"] = new PropertyConfigInfo()
+                {
+                    Comments = "What to do if the TXT record is never confirmed visible. Fail: fail the enrollment without submitting the challenge. Submit: submit the challenge anyway (use for split-horizon DNS where the verification server can't see the record).",
+                    Hidden = false,
+                    DefaultValue = "Fail",
+                    Type = "String"
+                },
+
+                // Challenge and order polling
+                ["ChallengePollingAttempts"] = new PropertyConfigInfo()
+                {
+                    Comments = "Maximum number of times to poll a submitted challenge for its result. TXT records are kept until the challenge is final.",
+                    Hidden = false,
+                    DefaultValue = EnrollmentSettings.DefaultChallengePollingAttempts.ToString(),
+                    Type = "Number"
+                },
+                ["ChallengePollingIntervalSeconds"] = new PropertyConfigInfo()
+                {
+                    Comments = "Seconds between challenge status polls.",
+                    Hidden = false,
+                    DefaultValue = EnrollmentSettings.DefaultChallengePollingIntervalSeconds.ToString(),
+                    Type = "Number"
+                },
+                ["OrderPollingAttempts"] = new PropertyConfigInfo()
+                {
+                    Comments = "Maximum number of times to poll the order while waiting for it to become ready and for the certificate to be issued.",
+                    Hidden = false,
+                    DefaultValue = EnrollmentSettings.DefaultOrderPollingAttempts.ToString(),
+                    Type = "Number"
+                },
+                ["OrderPollingIntervalSeconds"] = new PropertyConfigInfo()
+                {
+                    Comments = "Seconds between order status polls.",
+                    Hidden = false,
+                    DefaultValue = EnrollmentSettings.DefaultOrderPollingIntervalSeconds.ToString(),
+                    Type = "Number"
+                },
+                ["EnrollmentTimeBudgetSeconds"] = new PropertyConfigInfo()
+                {
+                    Comments = "Optional limit on the total time of one enrollment. When set, the enrollment fails with a message naming the step instead of being cut off by the caller's timeout (Command times out after 100 seconds). 0 = no limit.",
+                    Hidden = false,
+                    DefaultValue = "0",
+                    Type = "Number"
                 }
 
             };

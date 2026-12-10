@@ -1,3 +1,14 @@
+# v2.1.0
+* DNS verification now applies to every DNS provider plugin, including Infoblox and RFC 2136: the plugin confirms the exact TXT value is visible on the verification server(s) before submitting the challenge
+* `DnsVerificationServer` accepts multiple servers, ports and hostnames; an invalid value is an error instead of a silent fallback to public resolvers
+* New `DnsVerificationMode` setting, including `ConfiguredOnly` for networks without access to public resolvers
+* New settings for DNS verification attempts and interval, post-verification delay, failure action, challenge and order polling, and a total enrollment time budget
+* The plugin now waits for each challenge to be valid or invalid, and fails with the CA's error when a challenge is invalid
+* TXT records are removed only after the challenges are final and the order is finalized, and are also removed on failure
+* DNS checks and challenge polls are recorded in the enrollment flow summary
+* Fixed TXT values being compared case-insensitively
+* Fixed the misleading "will be synced later" message when an order is not ready 
+
 # v2.0.0
 * Dns Plugin Support
 * Cname Proxy Support 

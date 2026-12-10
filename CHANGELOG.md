@@ -7,7 +7,7 @@
 * TXT records are removed only after the challenges are final and the order is finalized, and are also removed on failure
 * DNS checks and challenge polls are recorded in the enrollment flow summary
 * Fixed TXT values being compared case-insensitively
-* Fixed the misleading "will be synced later" message when an order is not ready
+* Fixed the misleading "will be synced later" message when an order is not ready 
 
 # v2.0.0
 * Dns Plugin Support

@@ -117,7 +117,7 @@ Each plugin's own repository is the source of truth for its supported authentica
 
 Before submitting an ACME challenge, the plugin checks that the **exact** TXT value is visible in DNS. This applies to every DNS provider plugin, including on-premise ones such as Infoblox and RFC 2136.
 
-1. Wait `DnsPropagationDelaySeconds` (a fixed delay; usually 0 is fine now that the plugin polls).
+1. Wait `DnsPropagationDelaySeconds`, a fixed delay. When it is left empty, the default is **0** in `ConfiguredOnly` mode and **60** otherwise. An explicit value is always used, so 0 skips the delay in any mode.
 2. Query the verification servers every `DnsVerificationIntervalSeconds`, up to `DnsVerificationAttempts` times, until the value is visible:
    - **Configured servers** (`DnsVerificationServer`): **every** listed server must return the value.
    - **Public resolvers** (Google, Cloudflare, OpenDNS, Quad9): at least **3** must return it.
@@ -153,8 +153,10 @@ If the Gateway can reach the DNS provider and the ACME CA but not public DNS res
 ```text
 DnsVerificationMode        = ConfiguredOnly
 DnsVerificationServer      = 10.0.0.53, 10.0.1.53     (servers that answer for the challenge zone)
-DnsPropagationDelaySeconds = 0
+DnsPropagationDelaySeconds = (empty: 0 in this mode, so polling starts at once)
 ```
+
+The plugin then polls the listed servers until every one returns the exact TXT value, waits `PostVerificationDelaySeconds`, and only then asks the CA to validate. This confirms what your internal servers see. If the ACME CA resolves the zone from elsewhere, for example from a public DNS view, it can still miss the record, so give `PostVerificationDelaySeconds` enough time for your zone transfers.
 
 #### Staying within the caller's timeout
 
@@ -672,7 +674,7 @@ spec:
         * **EabHmacKey** - External Account Binding HMAC key (optional)
         * **SignerEncryptionPhrase** - Used to encrypt singer information when account is saved to disk (optional)
         * **AccountStoragePath** - Path for ACME account storage. Defaults to %APPDATA%\AcmeAccounts on Windows or ./AcmeAccounts in containers.
-        * **DnsPropagationDelaySeconds** - Fixed wait in seconds after creating DNS records, before checking that they are visible. With DNS verification polling this can usually be 0. Default 60.
+        * **DnsPropagationDelaySeconds** - Fixed wait in seconds after creating DNS records, before checking that they are visible. Leave empty for the default: 0 in ConfiguredOnly mode and 60 otherwise. Set 0 to skip the delay in any mode.
         * **DnsVerificationServer** - DNS server(s) used to verify challenge TXT records and to resolve CNAME delegation chains. Comma-separated IPs, IP:port, [IPv6]:port or hostnames (e.g. 10.3.10.37, ns1.corp.local). When set, every listed server must return the record. Leave empty to use public resolvers (unless DnsVerificationMode is ConfiguredOnly).
         * **DnsVerificationMode** - Auto (default): use DnsVerificationServer if set, otherwise public resolvers. ConfiguredOnly: use only DnsVerificationServer and never contact public resolvers (for restricted networks). Public: always use public resolvers.
         * **DnsVerificationAttempts** - Maximum number of checks that a challenge TXT record is visible before giving up. Default 6.

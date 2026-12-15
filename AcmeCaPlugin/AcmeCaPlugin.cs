@@ -151,11 +151,6 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
                 problems.Add($"{nameof(AcmeClientConfig.EabKid)} and {nameof(AcmeClientConfig.EabHmacKey)} must both be provided together, or neither.");
             }
 
-            if (config.DnsPropagationDelaySeconds < 0)
-            {
-                problems.Add($"{nameof(AcmeClientConfig.DnsPropagationDelaySeconds)} must be >= 0 (got {config.DnsPropagationDelaySeconds}).");
-            }
-
             problems.AddRange(ValidateDnsSettings(config));
 
             if (problems.Count > 0)
@@ -851,11 +846,15 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
             if (pendingChallenges.Count == 0)
                 return;
 
-            if (config.DnsPropagationDelaySeconds > 0)
+            if (settings.InitialPropagationDelay > TimeSpan.Zero)
             {
                 await flow.StepAsync("InitialPropagationDelay",
-                    async () => await budget.DelayAsync(TimeSpan.FromSeconds(config.DnsPropagationDelaySeconds), "InitialPropagationDelay"),
-                    detail: $"{config.DnsPropagationDelaySeconds}s");
+                    async () => await budget.DelayAsync(settings.InitialPropagationDelay, "InitialPropagationDelay"),
+                    detail: $"{settings.InitialPropagationDelay.TotalSeconds:0}s");
+            }
+            else
+            {
+                flow.Skip("InitialPropagationDelay", "0s");
             }
 
             flow.Branch("VerifyDnsRecords");

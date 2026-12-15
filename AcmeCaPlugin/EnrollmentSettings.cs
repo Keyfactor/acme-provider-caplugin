@@ -38,6 +38,13 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
     /// </summary>
     public sealed class EnrollmentSettings
     {
+        /// <summary>Initial propagation delay when none is configured, in Auto and Public modes.</summary>
+        public const int DefaultDnsPropagationDelaySeconds = 60;
+        /// <summary>
+        /// Initial propagation delay when none is configured, in ConfiguredOnly mode. The configured
+        /// servers are polled until they return the record, so a fixed wait first only adds time.
+        /// </summary>
+        public const int DefaultConfiguredOnlyDnsPropagationDelaySeconds = 0;
         public const int DefaultDnsVerificationAttempts = 6;
         public const int DefaultDnsVerificationIntervalSeconds = 5;
         public const int DefaultPostVerificationDelaySeconds = 10;
@@ -48,6 +55,8 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
 
         public DnsVerificationMode DnsVerificationMode { get; private set; } = DnsVerificationMode.Auto;
         public DnsVerificationFailureAction DnsVerificationFailureAction { get; private set; } = DnsVerificationFailureAction.Fail;
+        /// <summary>Fixed wait after the records are created and before verification starts.</summary>
+        public TimeSpan InitialPropagationDelay { get; private set; } = TimeSpan.FromSeconds(DefaultDnsPropagationDelaySeconds);
         public int DnsVerificationAttempts { get; private set; } = DefaultDnsVerificationAttempts;
         public TimeSpan DnsVerificationInterval { get; private set; } = TimeSpan.FromSeconds(DefaultDnsVerificationIntervalSeconds);
         public TimeSpan PostVerificationDelay { get; private set; } = TimeSpan.FromSeconds(DefaultPostVerificationDelaySeconds);
@@ -75,6 +84,10 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
             if (TryParseEnum<DnsVerificationFailureAction>(config.DnsVerificationFailureAction, out var action))
                 s.DnsVerificationFailureAction = action;
 
+            s.InitialPropagationDelay = TimeSpan.FromSeconds(NonNegative(config.DnsPropagationDelaySeconds,
+                s.DnsVerificationMode == DnsVerificationMode.ConfiguredOnly
+                    ? DefaultConfiguredOnlyDnsPropagationDelaySeconds
+                    : DefaultDnsPropagationDelaySeconds));
             s.DnsVerificationAttempts = Positive(config.DnsVerificationAttempts, DefaultDnsVerificationAttempts);
             s.DnsVerificationInterval = TimeSpan.FromSeconds(NonNegative(config.DnsVerificationIntervalSeconds, DefaultDnsVerificationIntervalSeconds));
             s.PostVerificationDelay = TimeSpan.FromSeconds(NonNegative(config.PostVerificationDelaySeconds, DefaultPostVerificationDelaySeconds));
@@ -117,6 +130,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
             RequirePositive(problems, nameof(AcmeClientConfig.DnsVerificationAttempts), config.DnsVerificationAttempts);
             RequirePositive(problems, nameof(AcmeClientConfig.ChallengePollingAttempts), config.ChallengePollingAttempts);
             RequirePositive(problems, nameof(AcmeClientConfig.OrderPollingAttempts), config.OrderPollingAttempts);
+            RequireNonNegative(problems, nameof(AcmeClientConfig.DnsPropagationDelaySeconds), config.DnsPropagationDelaySeconds);
             RequireNonNegative(problems, nameof(AcmeClientConfig.DnsVerificationIntervalSeconds), config.DnsVerificationIntervalSeconds);
             RequireNonNegative(problems, nameof(AcmeClientConfig.PostVerificationDelaySeconds), config.PostVerificationDelaySeconds);
             RequireNonNegative(problems, nameof(AcmeClientConfig.ChallengePollingIntervalSeconds), config.ChallengePollingIntervalSeconds);

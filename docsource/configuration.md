@@ -79,7 +79,7 @@ Each plugin's own repository is the source of truth for its supported authentica
 
 Before submitting an ACME challenge, the plugin checks that the **exact** TXT value is visible in DNS. This applies to every DNS provider plugin, including on-premise ones such as Infoblox and RFC 2136.
 
-1. Wait `DnsPropagationDelaySeconds` (a fixed delay; usually 0 is fine now that the plugin polls).
+1. Wait `DnsPropagationDelaySeconds`, a fixed delay. When it is left empty, the default is **0** in `ConfiguredOnly` mode and **60** otherwise. An explicit value is always used, so 0 skips the delay in any mode.
 2. Query the verification servers every `DnsVerificationIntervalSeconds`, up to `DnsVerificationAttempts` times, until the value is visible:
    - **Configured servers** (`DnsVerificationServer`): **every** listed server must return the value.
    - **Public resolvers** (Google, Cloudflare, OpenDNS, Quad9): at least **3** must return it.
@@ -115,8 +115,10 @@ If the Gateway can reach the DNS provider and the ACME CA but not public DNS res
 ```text
 DnsVerificationMode        = ConfiguredOnly
 DnsVerificationServer      = 10.0.0.53, 10.0.1.53     (servers that answer for the challenge zone)
-DnsPropagationDelaySeconds = 0
+DnsPropagationDelaySeconds = (empty: 0 in this mode, so polling starts at once)
 ```
+
+The plugin then polls the listed servers until every one returns the exact TXT value, waits `PostVerificationDelaySeconds`, and only then asks the CA to validate. This confirms what your internal servers see. If the ACME CA resolves the zone from elsewhere, for example from a public DNS view, it can still miss the record, so give `PostVerificationDelaySeconds` enough time for your zone transfers.
 
 #### Staying within the caller's timeout
 

@@ -12,8 +12,10 @@
         // Container Deployment Support
         public string AccountStoragePath { get; set; } = null;
 
-        // DNS Propagation Delay (in seconds) - wait this long after creating DNS records before checking propagation
-        public int DnsPropagationDelaySeconds { get; set; } = 60;
+        // Fixed wait (seconds) after creating DNS records, before verification polling starts.
+        // Empty = default: 0 in ConfiguredOnly mode, 60 otherwise (see EnrollmentSettings).
+        // An explicit value, including 60, is always used as given.
+        public int? DnsPropagationDelaySeconds { get; set; } = null;
 
         // DNS verification servers: comma-separated IPs, IP:port, [IPv6]:port or hostnames.
         // Used for TXT verification and CNAME resolution.

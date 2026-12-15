@@ -63,9 +63,9 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
                 // DNS Propagation Settings
                 ["DnsPropagationDelaySeconds"] = new PropertyConfigInfo()
                 {
-                    Comments = "Fixed wait in seconds after creating DNS records, before checking that they are visible. With DNS verification polling this can usually be 0. Set to 0 to skip the delay.",
+                    Comments = "Fixed wait in seconds after creating DNS records, before checking that they are visible. Leave empty for the default: 0 in ConfiguredOnly mode, where the configured servers are polled until they return the record, and 60 otherwise. Set 0 to skip the delay in any mode.",
                     Hidden = false,
-                    DefaultValue = "60",
+                    DefaultValue = "",
                     Type = "Number"
                 },
 

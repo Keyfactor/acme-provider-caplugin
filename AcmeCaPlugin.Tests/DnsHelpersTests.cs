@@ -377,6 +377,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Tests
             var s = EnrollmentSettings.FromConfig(new AcmeClientConfig());
             Assert.Equal(DnsVerificationMode.Auto, s.DnsVerificationMode);
             Assert.Equal(DnsVerificationFailureAction.Fail, s.DnsVerificationFailureAction);
+            Assert.Equal(TimeSpan.FromSeconds(60), s.InitialPropagationDelay);
             Assert.Equal(6, s.DnsVerificationAttempts);
             Assert.Equal(TimeSpan.FromSeconds(5), s.DnsVerificationInterval);
             Assert.Equal(TimeSpan.FromSeconds(10), s.PostVerificationDelay);
@@ -435,6 +436,53 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Tests
             Assert.Equal(TimeSpan.FromSeconds(7), s.DnsVerificationInterval);
             Assert.Null(s.EnrollmentTimeBudget);
             Assert.Equal(DnsVerificationMode.Auto, s.DnsVerificationMode);
+        }
+
+        [Theory]
+        [InlineData(null, 60)]
+        [InlineData("Auto", 60)]
+        [InlineData("Public", 60)]
+        [InlineData("ConfiguredOnly", 0)]
+        [InlineData("configuredonly", 0)]
+        public void Settings_InitialPropagationDelay_DefaultDependsOnMode(string mode, int expectedSeconds)
+        {
+            var s = EnrollmentSettings.FromConfig(new AcmeClientConfig { DnsVerificationMode = mode });
+            Assert.Equal(TimeSpan.FromSeconds(expectedSeconds), s.InitialPropagationDelay);
+        }
+
+        [Theory]
+        [InlineData("ConfiguredOnly", 60)]
+        [InlineData("ConfiguredOnly", 15)]
+        [InlineData("Auto", 0)]
+        [InlineData("Public", 5)]
+        public void Settings_InitialPropagationDelay_ExplicitValueAlwaysWins(string mode, int seconds)
+        {
+            var s = EnrollmentSettings.FromConfig(new AcmeClientConfig { DnsVerificationMode = mode, DnsPropagationDelaySeconds = seconds });
+            Assert.Equal(TimeSpan.FromSeconds(seconds), s.InitialPropagationDelay);
+        }
+
+        [Fact]
+        public void Settings_InitialPropagationDelay_NegativeIsReported_AndFallsBackToDefault()
+        {
+            var config = new AcmeClientConfig { DnsVerificationMode = "ConfiguredOnly", DnsPropagationDelaySeconds = -1 };
+
+            Assert.Contains(EnrollmentSettings.Validate(config), p => p.Contains("DnsPropagationDelaySeconds") && p.Contains("-1"));
+            Assert.Equal(TimeSpan.Zero, EnrollmentSettings.FromConfig(config).InitialPropagationDelay);
+        }
+
+        [Theory]
+        [InlineData(@"{ ""DnsPropagationDelaySeconds"": """", ""DnsVerificationMode"": ""ConfiguredOnly"" }", 0)]
+        [InlineData(@"{ ""DnsPropagationDelaySeconds"": """", ""DnsVerificationMode"": ""Auto"" }", 60)]
+        [InlineData(@"{ ""DnsVerificationMode"": ""ConfiguredOnly"" }", 0)]
+        [InlineData(@"{ ""DnsPropagationDelaySeconds"": ""60"", ""DnsVerificationMode"": ""ConfiguredOnly"" }", 60)]
+        [InlineData(@"{ ""DnsPropagationDelaySeconds"": 60, ""DnsVerificationMode"": ""ConfiguredOnly"" }", 60)]
+        [InlineData(@"{ }", 60)]
+        public void Settings_JsonFromGateway_PropagationDelay(string json, int expectedSeconds)
+        {
+            // An existing CA saved before this change stores "60" or 60 and keeps it; only an empty
+            // or missing value takes the mode-dependent default.
+            var config = Newtonsoft.Json.JsonConvert.DeserializeObject<AcmeClientConfig>(json);
+            Assert.Equal(TimeSpan.FromSeconds(expectedSeconds), EnrollmentSettings.FromConfig(config).InitialPropagationDelay);
         }
 
         #endregion

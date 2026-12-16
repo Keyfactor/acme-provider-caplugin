@@ -38,11 +38,12 @@ Each plugin repository documents its own supported authentication methods and co
    a. Retrieve DNS-01 challenge.
    b. Resolve any CNAME delegation: follow the CNAME chain from `_acme-challenge.<domain>` to its terminal target (see CNAME Delegation below).
    c. Select the DNS provider plugin for the zone that owns the (resolved) record name and publish the challenge TXT record there.
-   d. Wait for DNS propagation and validate record.
-   e. Notify ACME provider to trigger validation.
+   d. Confirm the exact TXT value is visible on the verification DNS server(s), then wait PostVerificationDelaySeconds.
+   e. Notify ACME provider to trigger validation, and wait until each challenge is valid or invalid.
 4. Once all challenges are valid, finalize the order using CSR.
-5. Download the signed certificate from ACME provider.
-6. Return PEM certificate to the Gateway.
+5. Remove the challenge TXT records (this also runs on every failure path).
+6. Download the signed certificate from ACME provider.
+7. Return PEM certificate to the Gateway.
 ```
 
 The plugin uses a modular design that separates ACME communication logic and DNS challenge automation, allowing for future extensibility in both areas.
@@ -73,14 +74,84 @@ Each plugin's own repository is the source of truth for its supported authentica
 
 </details>
 
-<details>
-<summary><strong>⏱ DNS Propagation Logic</strong></summary>
+### ⏱ DNS Propagation Logic
 
-Before submitting ACME challenges, the plugin verifies DNS propagation using multiple public resolvers (Google, Cloudflare, OpenDNS, Quad9). A record must be visible on **at least 3 servers** to proceed, with up to **3 retries** spaced by 10 seconds.
+Before submitting an ACME challenge, the plugin checks that the **exact** TXT value is visible in DNS. This applies to every DNS provider plugin, including on-premise ones such as Infoblox and RFC 2136.
 
-This logic is handled by the `DnsVerificationHelper` class and ensures a high-confidence validation before proceeding.
+An enrollment goes through five timed phases, numbered ① to ⑤ in the flowchart and the table below. Two of them are **fixed waits** that always take their full time (① and ③, yellow in the flowchart). The other three are **polling loops** that stop as soon as the thing they wait for has happened (②, ④ and ⑤, blue). A polling loop has two settings: **attempts** is how many times it checks, and **interval** is how long it waits between checks.
 
-</details>
+**Diagrams** (each opens on its own page, at full width):
+
+- [How an enrollment spends its time](docs/dns-timing.md): a flowchart of the five phases, which setting controls each, and where an enrollment can fail.
+- [A captured enrollment, step by step](docs/sample-enrollment-timing.md): a real `ConfiguredOnly` run with the Infoblox plugin, timed against those phases from a packet capture.
+
+Defaults for each setting, and what makes a check succeed, are in the table below.
+
+With more than one name in the request (for example `example.com` and `*.example.com`), every record is created first, ① runs once for all of them, ② runs for each name in turn, and all challenges are submitted together before ④ waits for each.
+
+#### What each setting waits for, and when to change it
+
+| | Phase | Settings | Default | Longest wait | What it waits for | Change it when |
+|---|---|---|---|---|---|---|
+| ① | Initial delay | `DnsPropagationDelaySeconds` | empty: **0** in `ConfiguredOnly`, **60** in `Auto` and `Public` | the value, every time | Nothing. A fixed pause before the first DNS check. | Rarely needed: ② already waits for the record. Set it only if your DNS provider reports success before any server holds the record. |
+| ② | DNS check | `DnsVerificationAttempts`<br/>`DnsVerificationIntervalSeconds` | 6<br/>5 s | (attempts − 1) × interval, per name: **25 s**. The first check runs at once. | Your verification servers returning the exact TXT value. | The enrollment fails with *"TXT record … was not visible on …"*. Typical causes: secondaries that receive the change by zone transfer, or a DNS service that reloads slowly. Raise the attempts first. |
+| ③ | Post-verification delay | `PostVerificationDelaySeconds` | 10 s | the value, every time | Nothing. A fixed pause between "our servers see it" and "ask the CA to look". | ② passes but the CA reports *"No TXT record found"*. The CA reads your zone from different servers (secondaries, anycast nodes, a public view) that update later. |
+| ④ | Challenge polling | `ChallengePollingAttempts`<br/>`ChallengePollingIntervalSeconds` | 15<br/>2 s | attempts × interval, per name: **30 s** | The CA finishing its own DNS lookup: `valid` or `invalid`. | The enrollment fails with *"Challenge was still 'pending' after … poll(s)"*: the CA is slow to validate. |
+| ⑤ | Order polling | `OrderPollingAttempts`<br/>`OrderPollingIntervalSeconds` | 30<br/>2 s | attempts × interval, for each of the two rounds: up to **2 × 60 s** | The CA marking the order ready, then issuing the certificate. Usually immediate. | The enrollment fails with *"The order was still '…' after waiting about …"*: the CA is slow to issue. |
+| | Overall limit | `EnrollmentTimeBudgetSeconds` | 0 (no limit) | caps all of the above | | Always, in Keyfactor Command: set it below Command's 100-second timeout (see below). The error then names the step that ran out of time: *"Enrollment time budget of …s exhausted at step '…'"*. |
+
+Reading the numbers:
+
+- **Attempts × interval sets the longest wait, not the usual one.** A loop stops at the first success: a record that is visible at once costs one DNS query, not 25 seconds.
+- **② checks before its first wait; ④ and ⑤ wait before each check.** That is why their longest waits are (attempts − 1) × interval and attempts × interval respectively.
+- **Prefer more attempts to a longer interval.** Six checks 5 seconds apart (25 s) and four checks 10 seconds apart (30 s) cover about the same time, but the first notices the record within 5 seconds of it appearing, the second only within 10.
+- **The fixed waits, ① and ③, are paid on every enrollment.** With the defaults in `Auto` mode they add 70 seconds; in `ConfiguredOnly` mode, 10 seconds.
+- **The longest waits add up to more than Command allows.** For one name with the defaults, the sum is 245 seconds in `Auto` mode and 185 in `ConfiguredOnly`, against Command's 100-second timeout. A normal enrollment uses only a fraction of that, but a slow DNS server or CA can exceed it; set `EnrollmentTimeBudgetSeconds` so the error is clear.
+
+If the record never becomes visible, the enrollment fails **without** submitting the challenge (a CA attempt with a missing record would fail anyway). Set `DnsVerificationFailureAction` to `Submit` to submit anyway, for example with split-horizon DNS where the verification server can't see the record.
+
+Every DNS check and challenge poll is recorded in the enrollment's flow summary, for example:
+
+```text
+[OK]   DnsCheck:www.example.com#1 - 0/2 found (need 2): 10.0.0.53:53=absent, 10.0.1.53:53=absent
+[OK]   DnsCheck:www.example.com#2 - 2/2 found (need 2): 10.0.0.53:53=found, 10.0.1.53:53=found
+[OK]   DnsVerified:www.example.com - _acme-challenge.www.example.com after 2 attempt(s)
+[OK]   ChallengeStatus:www.example.com#1 - valid
+```
+
+#### Choosing the verification servers
+
+| `DnsVerificationMode` | Servers used |
+|---|---|
+| `Auto` (default) | `DnsVerificationServer` if set, otherwise public resolvers. |
+| `ConfiguredOnly` | Only `DnsVerificationServer`. Public resolvers are **never** contacted. Initialization fails if no server is set. |
+| `Public` | Always public resolvers. |
+
+`DnsVerificationServer` accepts a comma-separated list of IPv4 addresses, `IP:port`, IPv6 addresses, `[IPv6]:port` and hostnames (resolved with the system resolver at each enrollment). A value that can't be parsed or resolved is an error; the plugin never falls back to public resolvers silently. The same servers are used to resolve CNAME delegation.
+
+#### Restricted networks
+
+If the Gateway can reach the DNS provider and the ACME CA but not public DNS resolvers:
+
+```text
+DnsVerificationMode        = ConfiguredOnly
+DnsVerificationServer      = 10.0.0.53, 10.0.1.53     (servers that answer for the challenge zone)
+DnsPropagationDelaySeconds = (empty: 0 in this mode, so polling starts at once)
+```
+
+The plugin then polls the listed servers until every one returns the exact TXT value, waits `PostVerificationDelaySeconds`, and only then asks the CA to validate. This confirms what your internal servers see. If the ACME CA resolves the zone from elsewhere, for example from a public DNS view, it can still miss the record, so give `PostVerificationDelaySeconds` enough time for your zone transfers.
+
+#### Staying within the caller's timeout
+
+Enrollment is synchronous: the Gateway's caller waits for the certificate. Keyfactor Command's request to the Gateway times out after **100 seconds**, regardless of the workflow step timeout. Set `EnrollmentTimeBudgetSeconds` below that limit so a slow enrollment fails with a message naming the step, instead of being cut off. For example:
+
+```text
+EnrollmentTimeBudgetSeconds    = 90
+DnsPropagationDelaySeconds     = 0
+DnsVerificationAttempts        = 6     (5s apart, first at once = up to 25s of waiting)
+PostVerificationDelaySeconds   = 10
+ChallengePollingAttempts       = 15    (x 2s = up to 30s)
+```
 
 <details>
 <summary><strong>🔗 CNAME Delegation (Proxy) Lookup</strong></summary>
@@ -130,7 +201,7 @@ Resolution + placement:
   ACME CA queries _acme-challenge.www.example.com, follows the CNAMEs, finds the TXT ✅
 ```
 
-> ℹ️ **Private/internal delegation zones:** set `DnsVerificationServer` to your authoritative DNS server IP. The `CnameResolver` honors it for the CNAME lookups; otherwise public resolvers (Google, Cloudflare, Quad9) are used.
+> ℹ️ **Private/internal delegation zones:** set `DnsVerificationServer` to DNS servers that answer for the delegation zone. The CNAME lookups use the same servers as TXT verification (see **DNS Propagation Logic**).
 
 </details>
 
@@ -146,7 +217,7 @@ Authentication methods and required configuration keys are specific to each DNS 
 
 On-premise and private DNS support (e.g. RFC 2136 dynamic updates against BIND/PowerDNS with TSIG) is provided by the corresponding DNS provider plugin — see its repository under the [`-dnsplugin` list](https://github.com/orgs/Keyfactor/repositories?q=-dnsplugin) for TSIG key generation, server/zone settings, and setup examples.
 
-> ⚠️ **Private DNS Zones:** For private/local DNS zones (e.g., `.local`) that are not reachable via public resolvers, set `DnsVerificationServer` to your authoritative DNS server IP. This ACME plugin uses it both to verify TXT record propagation and to resolve CNAME delegation chains.
+> ⚠️ **Private DNS Zones:** For private/local DNS zones (e.g., `.local`) that are not reachable via public resolvers, set `DnsVerificationServer` to DNS servers that answer for the zone, and consider `DnsVerificationMode = ConfiguredOnly`. The plugin uses these servers both to confirm the TXT record is visible and to resolve CNAME delegation chains. Private DNS providers are verified the same way as public ones.
 
 </details>
 
@@ -169,9 +240,7 @@ You can configure **multiple DNS provider plugins** and the Gateway selects the 
 <details>
 <summary><strong>🚫 No Offline Challenge Retry (Initial Release)</strong></summary>
 
-In this initial release, there is **no background or offline retry** for ACME challenges that timeout. If DNS propagation takes too long and the challenge is not verified in time, the certificate **request will fail immediately**.
-
-> ⚠️ However, in testing across all supported DNS providers and ACME services (e.g., Let's Encrypt, Google CAS, ZeroSSL, Buypass), propagation has been fast enough to avoid these timeouts in all observed cases.
+There is **no background or offline retry**. Certificate sync and single-record lookup are not supported, so an order that isn't ready when the plugin stops waiting is not picked up later: the request fails and must be retried. Increase `DnsVerificationAttempts`, `ChallengePollingAttempts` or `OrderPollingAttempts` if your DNS or CA needs longer, within the caller's timeout (see **Staying within the caller's timeout**).
 
 </details>
 
@@ -403,9 +472,9 @@ This section outlines all required ports, file access, permissions, and validati
 <details>
 <summary><strong>🌐 DNS Propagation Check Behavior</strong></summary>
 
-- **Initial Release Behavior**:
-  - DNS challenge propagation is checked during the interactive enrollment phase only.
-  - If propagation takes too long (> 60s), the request will fail. No deferred background polling occurs.
+- **Behavior**:
+  - DNS visibility is checked during the interactive enrollment only, using the settings described in **DNS Propagation Logic**.
+  - If the record isn't visible after `DnsVerificationAttempts` checks, the request fails without submitting the challenge (unless `DnsVerificationFailureAction` is `Submit`). No deferred background polling occurs.
   - There is **no offline retry mechanism** (e.g., for sync jobs) to pick up completed validations that succeeded after a delay.
 
 - **Future Considerations**:

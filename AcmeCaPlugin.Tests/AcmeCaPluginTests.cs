@@ -38,7 +38,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Tests
             string email = "test@example.com",
             string eabKid = null,
             string eabHmac = null,
-            int dnsDelay = 0,
+            int? dnsDelay = 0,
             string accountStoragePath = null,
             string dnsVerificationServer = null,
             Dictionary<string, object> extra = null)
@@ -573,7 +573,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Tests
         private async Task<(EnrollmentResult Result, ZoneDomainValidator Validator)> EnrollPending(
             FakeAcmeServer server,
             ZoneDomainValidator validator = null,
-            int dnsDelay = 0,
+            int? dnsDelay = 0,
             string dnsVerificationServer = "10.0.0.5",
             Dictionary<string, object> extra = null)
         {
@@ -757,6 +757,49 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Tests
             Assert.Equal(new[] { 60.0, 10.0 }, _delay.Waits.Select(w => w.TotalSeconds));
             // With nothing configured, three public resolvers must agree.
             Assert.Contains("found (need 3)", result.StatusMessage);
+        }
+
+        [Fact]
+        public async Task Enroll_ConfiguredOnly_DelayNotSet_PollsImmediately_ThenWaitsPostVerificationDelay()
+        {
+            // Restricted networks: the configured server is polled at once, and the only fixed wait
+            // is the one after the record is confirmed visible.
+            using var server = new FakeAcmeServer { AuthzStatus = "pending" };
+
+            var (result, _) = await EnrollPending(server, dnsDelay: null,
+                extra: Settings(("DnsVerificationMode", "ConfiguredOnly")));
+
+            Assert.Equal((int)Keyfactor.PKI.Enums.EJBCA.EndEntityStatus.GENERATED, result.Status);
+            Assert.Equal(new[] { 10.0 }, _delay.Waits.Select(w => w.TotalSeconds));
+            Assert.Contains("[SKIP] InitialPropagationDelay", result.StatusMessage);
+            // Verification happens before the post-verification delay and the challenge submission.
+            var verified = result.StatusMessage.IndexOf("DnsVerified:example.com", StringComparison.Ordinal);
+            var post = result.StatusMessage.IndexOf("PostVerificationDelay", StringComparison.Ordinal);
+            var submit = result.StatusMessage.IndexOf("SubmitChallenge:example.com", StringComparison.Ordinal);
+            Assert.True(verified >= 0 && verified < post && post < submit);
+        }
+
+        [Fact]
+        public async Task Enroll_ConfiguredOnly_ExplicitDelay_IsStillUsed()
+        {
+            using var server = new FakeAcmeServer { AuthzStatus = "pending" };
+
+            var (result, _) = await EnrollPending(server, dnsDelay: 15,
+                extra: Settings(("DnsVerificationMode", "ConfiguredOnly")));
+
+            Assert.Equal((int)Keyfactor.PKI.Enums.EJBCA.EndEntityStatus.GENERATED, result.Status);
+            Assert.Equal(new[] { 15.0, 10.0 }, _delay.Waits.Select(w => w.TotalSeconds));
+        }
+
+        [Fact]
+        public async Task Enroll_AutoMode_DelayNotSet_KeepsThe60sDefault()
+        {
+            using var server = new FakeAcmeServer { AuthzStatus = "pending" };
+
+            var (result, _) = await EnrollPending(server, dnsDelay: null, dnsVerificationServer: null);
+
+            Assert.Equal((int)Keyfactor.PKI.Enums.EJBCA.EndEntityStatus.GENERATED, result.Status);
+            Assert.Equal(new[] { 60.0, 10.0 }, _delay.Waits.Select(w => w.TotalSeconds));
         }
 
         #endregion

@@ -41,14 +41,11 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Clients.Acme
         public const string AuthorizationProcessing = "processing"; // Validation in progress
 
         // Challenge status constants
-        public const string ChallengeValid = "valid"; // Challenge successfully validated
+        public const string ChallengeValid = "valid";     // Challenge successfully validated
+        public const string ChallengeInvalid = "invalid"; // Challenge failed
 
-        // HTTP and retry configuration
+        // HTTP and retry configuration. Order and challenge polling come from EnrollmentSettings.
         private const int MaxNonceRetries = 3;
-        private const int MaxStatusPollingRetries = 30;
-        private const int StatusPollingDelayMs = 2000;
-        private const int ChallengePollingDelayMs = 1000;
-        private const int MaxChallengePollingRetries = 5;
         private const string UserAgentString = "KeyfactorAcmePlugin/1.0";
         private const string JoseContentType = "application/jose+json";
 
@@ -59,6 +56,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Clients.Acme
         private readonly ILogger _log;
         private AcmeProtocolClient _client;
         private readonly AcmeClientConfig _config;
+        private readonly EnrollmentSettings _settings;
         private readonly HttpClient _httpClient;
         private bool _disposed;
 
@@ -94,6 +92,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Clients.Acme
         {
             _log = log ?? throw new ArgumentNullException(nameof(log));
             _config = config ?? throw new ArgumentNullException(nameof(config));
+            _settings = EnrollmentSettings.FromConfig(config);
             _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
             Account = account ?? throw new ArgumentNullException(nameof(account));
 
@@ -291,12 +290,15 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Clients.Acme
         /// </summary>
         /// <param name="orderDetails">Order details in "ready" status</param>
         /// <param name="csr">DER-encoded Certificate Signing Request</param>
+        /// <param name="budget">Enrollment time budget for the polling waits (optional)</param>
         /// <returns>Updated order details, typically "processing" or "valid" status</returns>
         /// <exception cref="InvalidOperationException">Thrown if order not ready or missing finalize URL</exception>
-        internal async Task<OrderDetails> FinalizeOrderAsync(OrderDetails orderDetails, byte[] csr)
+        internal async Task<OrderDetails> FinalizeOrderAsync(OrderDetails orderDetails, byte[] csr, EnrollmentBudget budget = null)
         {
+            budget ??= EnrollmentBudget.Unlimited();
+
             // Ensure order is ready for finalization
-            await WaitForOrderStatusAsync(orderDetails, OrderReady);
+            await WaitForOrderStatusAsync(orderDetails, OrderReady, budget);
 
             if (orderDetails.Payload?.Status != OrderReady)
             {
@@ -332,7 +334,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Clients.Acme
             orderDetails.Payload = updatedPayload;
 
             // Wait for processing to complete
-            await WaitForOrderStatusAsync(orderDetails, OrderProcessing, negate: true);
+            await WaitForOrderStatusAsync(orderDetails, OrderProcessing, budget, negate: true);
 
             _log.LogInformation("Order finalized successfully with status: {Status}", updatedPayload.Status);
             return orderDetails;
@@ -417,11 +419,12 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Clients.Acme
         }
 
         /// <summary>
-        /// Submits challenge response and polls for completion with optimized retry logic.
-        /// Implements exponential backoff and proper error handling.
+        /// Tells the CA the challenge is ready to be validated (RFC 8555 §7.5.1). Returns the
+        /// challenge as the CA returned it; use <see cref="WaitForChallengeAsync"/> to wait for
+        /// the result.
         /// </summary>
         /// <param name="challenge">Challenge to answer</param>
-        /// <returns>Final challenge status after completion or timeout</returns>
+        /// <returns>The challenge returned by the CA (usually "pending" or "processing")</returns>
         /// <exception cref="NotSupportedException">Thrown if challenge URL is missing</exception>
         internal async Task<Challenge> AnswerChallengeAsync(Challenge challenge)
         {
@@ -432,7 +435,6 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Clients.Acme
 
             _log.LogDebug("Submitting challenge response to {Url}", challenge.Url);
 
-            // Submit challenge response
             var response = await PostWithNonceRetry(challenge.Url, async nonce =>
             {
                 var payload = new { }; // Empty object for challenge response
@@ -448,56 +450,79 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Clients.Acme
                 throw new InvalidOperationException($"AnswerChallenge failed: {response.StatusCode} - {responseJson}");
             }
 
-            challenge = JsonConvert.DeserializeObject<Challenge>(responseJson);
+            var submitted = JsonConvert.DeserializeObject<Challenge>(responseJson);
+            if (string.IsNullOrEmpty(submitted?.Url))
+            {
+                // Some CAs return a minimal body; keep polling the original challenge URL.
+                submitted ??= new Challenge();
+                submitted.Url = challenge.Url;
+            }
 
-            // Poll for challenge completion
-            return await PollChallengeStatusAsync(challenge);
+            _log.LogInformation("Challenge submitted, status: {Status}", submitted.Status);
+            return submitted;
         }
 
         /// <summary>
-        /// Polls challenge status until completion or timeout with exponential backoff.
+        /// Polls a submitted challenge until it is "valid" or "invalid", using
+        /// ChallengePollingAttempts and ChallengePollingIntervalSeconds.
         /// </summary>
-        /// <param name="challenge">Challenge to monitor</param>
-        /// <returns>Final challenge status</returns>
-        private async Task<Challenge> PollChallengeStatusAsync(Challenge challenge)
+        /// <param name="challenge">The submitted challenge</param>
+        /// <param name="budget">Enrollment time budget for the waits (optional)</param>
+        /// <param name="onPoll">Called with the poll number and status after each poll, for flow logging</param>
+        /// <returns>The challenge in "valid" state</returns>
+        /// <exception cref="InvalidOperationException">The challenge is invalid, or still not final after all polls</exception>
+        internal async Task<Challenge> WaitForChallengeAsync(Challenge challenge, EnrollmentBudget budget = null, Action<int, string> onPoll = null)
         {
-            var attempts = 0;
+            budget ??= EnrollmentBudget.Unlimited();
+            var maxPolls = _settings.ChallengePollingAttempts;
+            Exception lastError = null;
 
-            while (IsChallengePending(challenge.Status) && attempts < MaxChallengePollingRetries)
+            for (var poll = 0; ; poll++)
             {
-                await Task.Delay(ChallengePollingDelayMs);
-                attempts++;
+                if (challenge?.Status == ChallengeValid)
+                {
+                    _log.LogInformation("Challenge {Url} is valid", challenge.Url);
+                    return challenge;
+                }
 
-                _log.LogDebug("Polling challenge status (attempt {Attempts}/{MaxRetries})",
-                    attempts, MaxChallengePollingRetries);
+                if (challenge?.Status == ChallengeInvalid)
+                {
+                    var error = challenge.Error != null ? JsonConvert.SerializeObject(challenge.Error) : "no error details returned";
+                    _log.LogError("Challenge validation failed. ACME server error: {ErrorJson}", error);
+                    throw new InvalidOperationException($"The CA rejected the challenge: {error}");
+                }
+
+                if (poll >= maxPolls)
+                {
+                    var status = challenge?.Status ?? "unknown";
+                    var reason = lastError != null ? $" Last polling error: {lastError.Message}" : string.Empty;
+                    throw new InvalidOperationException(
+                        $"Challenge was still '{status}' after {maxPolls} poll(s) every {_settings.ChallengePollingInterval.TotalSeconds:0}s. " +
+                        $"Increase ChallengePollingAttempts or ChallengePollingIntervalSeconds if the CA needs longer to validate.{reason}");
+                }
+
+                await budget.DelayAsync(_settings.ChallengePollingInterval, $"ChallengeStatus#{poll + 1}");
 
                 try
                 {
-                    challenge = await GetChallengeDetailsAsync(challenge.Url);
+                    var updated = await GetChallengeDetailsAsync(challenge.Url);
+                    if (updated != null)
+                    {
+                        if (string.IsNullOrEmpty(updated.Url))
+                            updated.Url = challenge.Url;
+                        challenge = updated;
+                    }
+                    lastError = null;
                 }
                 catch (Exception ex)
                 {
-                    _log.LogWarning(ex, "Error polling challenge status on attempt {Attempts}", attempts);
-                    if (attempts >= MaxChallengePollingRetries)
-                        throw;
+                    lastError = ex;
+                    _log.LogWarning(ex, "Error polling challenge status on poll {Poll}", poll + 1);
                 }
+
+                _log.LogDebug("Challenge status poll {Poll}/{MaxPolls}: {Status}", poll + 1, maxPolls, challenge?.Status);
+                onPoll?.Invoke(poll + 1, lastError != null ? $"error: {lastError.Message}" : challenge?.Status);
             }
-
-            if (attempts >= MaxChallengePollingRetries)
-            {
-                _log.LogWarning("Challenge polling exceeded max retries ({MaxRetries})", MaxChallengePollingRetries);
-            }
-
-            _log.LogInformation("Challenge completed with status: {Status}", challenge.Status);
-
-            // Log error details if challenge failed
-            if (challenge.Status == "invalid" && challenge.Error != null)
-            {
-                var errorJson = JsonConvert.SerializeObject(challenge.Error);
-                _log.LogError("Challenge validation failed. ACME server error: {ErrorJson}", errorJson);
-            }
-
-            return challenge;
         }
 
         /// <summary>
@@ -522,12 +547,6 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Clients.Acme
 
             return JsonConvert.DeserializeObject<Challenge>(responseJson);
         }
-
-        /// <summary>
-        /// Determines if a challenge is still pending completion.
-        /// </summary>
-        private static bool IsChallengePending(string status) =>
-            status == AuthorizationPending || status == AuthorizationProcessing;
 
         #endregion
 
@@ -656,7 +675,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Clients.Acme
         /// <param name="orderDetails">Order to monitor</param>
         /// <param name="targetStatus">Status to wait for</param>
         /// <param name="negate">If true, wait until status is NOT the target</param>
-        private async Task WaitForOrderStatusAsync(OrderDetails orderDetails, string targetStatus, bool negate = false)
+        private async Task WaitForOrderStatusAsync(OrderDetails orderDetails, string targetStatus, EnrollmentBudget budget, bool negate = false)
         {
             if (string.IsNullOrEmpty(orderDetails.OrderUrl))
             {
@@ -666,23 +685,24 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Clients.Acme
             }
 
             var attempts = 0;
+            var maxRetries = _settings.OrderPollingAttempts;
             var operation = negate ? "NOT be" : "become";
 
             do
             {
                 if (attempts > 0)
                 {
-                    if (attempts > MaxStatusPollingRetries)
+                    if (attempts > maxRetries)
                     {
                         _log.LogWarning("Maximum retries ({MaxRetries}) reached waiting for order to {Operation} {Status}",
-                            MaxStatusPollingRetries, operation, targetStatus);
+                            maxRetries, operation, targetStatus);
                         break;
                     }
 
                     _log.LogDebug("Waiting for order to {Operation} {Status} (attempt {Attempts}/{MaxRetries})",
-                        operation, targetStatus, attempts, MaxStatusPollingRetries);
+                        operation, targetStatus, attempts, maxRetries);
 
-                    await Task.Delay(StatusPollingDelayMs);
+                    await budget.DelayAsync(_settings.OrderPollingInterval, $"OrderStatus:{targetStatus}#{attempts}");
 
                     try
                     {
@@ -698,7 +718,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Clients.Acme
                         _log.LogWarning(ex, "Error updating order details on attempt {Attempts}", attempts);
 
                         // Fail fast after half the maximum attempts
-                        if (attempts >= MaxStatusPollingRetries / 2)
+                        if (attempts >= Math.Max(1, maxRetries / 2))
                             throw;
                     }
                 }

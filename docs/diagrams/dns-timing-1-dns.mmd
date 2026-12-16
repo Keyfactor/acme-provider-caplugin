@@ -1,0 +1,20 @@
+%%{init: {"flowchart": {"nodeSpacing": 40, "rankSpacing": 45}}}%%
+flowchart TD
+    A(["Order created, TXT record<br/>written by the DNS plugin"]) --> D["① Fixed wait<br/>DnsPropagationDelaySeconds"]
+    D --> E{"② Exact TXT value<br/>on every<br/>verification server?"}
+    E -- "not yet" --> F["Wait<br/>DnsVerificationIntervalSeconds,<br/>then check again.<br/>Up to DnsVerificationAttempts<br/>checks in all."]
+    F --> E
+    E -- "yes" --> H["③ Fixed wait<br/>PostVerificationDelaySeconds"]
+    E -- "still missing<br/>after the last check" --> G{"Dns<br/>Verification<br/>FailureAction"}
+    G -- "Fail (default)" --> X(["Enrollment fails.<br/>Challenge not submitted.<br/>TXT record deleted."])
+    G -- "Submit" --> H
+    H --> S(["Submit the challenge:<br/>continue in part 2"])
+
+    classDef fixed fill:#fff3cd,stroke:#b8860b,color:#000
+    classDef poll fill:#d6ecff,stroke:#1f6fb2,color:#000
+    classDef fail fill:#f8d7da,stroke:#a71d2a,color:#000
+    classDef done fill:#d4edda,stroke:#2e7d32,color:#000
+    class D,H fixed
+    class E,F poll
+    class X fail
+    class S done

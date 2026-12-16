@@ -78,53 +78,14 @@ Each plugin's own repository is the source of truth for its supported authentica
 
 Before submitting an ACME challenge, the plugin checks that the **exact** TXT value is visible in DNS. This applies to every DNS provider plugin, including on-premise ones such as Infoblox and RFC 2136.
 
-An enrollment goes through five timed phases, numbered ① to ⑤ in the diagram and the table below. Two of them are **fixed waits** that always take their full time (① and ③, yellow). The other three are **polling loops** that stop as soon as the thing they wait for has happened (②, ④ and ⑤, blue). A polling loop has two settings: **attempts** is how many times it checks, and **interval** is how long it waits between checks.
+An enrollment goes through five timed phases, numbered ① to ⑤ in the flowchart and the table below. Two of them are **fixed waits** that always take their full time (① and ③, yellow in the flowchart). The other three are **polling loops** that stop as soon as the thing they wait for has happened (②, ④ and ⑤, blue). A polling loop has two settings: **attempts** is how many times it checks, and **interval** is how long it waits between checks.
 
-```mermaid
-flowchart TD
-    A(["Enrollment request from Command"]) --> B["Create the ACME order"]
-    B --> C["Create the _acme-challenge TXT record<br/>through the DNS provider plugin<br/>(Infoblox, Azure DNS, RFC 2136, ...)"]
+**Diagrams** (each opens on its own page, at full width):
 
-    subgraph BUDGET["All waits in this box count against EnrollmentTimeBudgetSeconds"]
-        direction TB
-        D["① FIXED WAIT, once<br/>DnsPropagationDelaySeconds"]
-        D --> E{"② DNS CHECK<br/>exact TXT value visible<br/>on the verification servers?"}
-        E -- "not yet" --> F["wait<br/>DnsVerificationIntervalSeconds"]
-        F -- "up to DnsVerificationAttempts<br/>checks in all" --> E
-        E -- "never visible" --> G{"DnsVerificationFailureAction"}
-        G -- "Fail (default)" --> X(["Enrollment fails.<br/>Challenge not submitted."])
-        G -- "Submit" --> H
-        E -- "yes" --> H["③ FIXED WAIT, once<br/>PostVerificationDelaySeconds"]
-        H --> I["Submit the challenge.<br/>The CA now looks up the TXT record."]
-        I --> JW["wait<br/>ChallengePollingIntervalSeconds"]
-        JW --> J{"④ CHALLENGE POLLING<br/>ask the CA:<br/>challenge valid yet?"}
-        J -- "pending: up to<br/>ChallengePollingAttempts<br/>polls in all" --> JW
-        J -- "invalid, or pending<br/>after the last poll" --> Y(["Enrollment fails<br/>with the CA's status"])
-        J -- "valid" --> K["⑤ ORDER POLLING, round 1<br/>wait OrderPollingIntervalSeconds,<br/>up to OrderPollingAttempts,<br/>until the order is ready"]
-        K --> L["Finalize: send the CSR"]
-        L --> M["⑤ ORDER POLLING, round 2<br/>same settings,<br/>until the certificate is issued"]
-        K -- "not ready" --> W(["Enrollment fails:<br/>order not ready"])
-        M -- "not issued" --> W
-    end
+- [How an enrollment spends its time](docs/dns-timing.md): a flowchart of the five phases, which setting controls each, and where an enrollment can fail.
+- [A captured enrollment, step by step](docs/sample-enrollment-timing.md): a real `ConfiguredOnly` run with the Infoblox plugin, timed against those phases from a packet capture.
 
-    C --> D
-    M -- "issued" --> N["Download the certificate"]
-    N --> Z(["Delete the TXT record.<br/>Also runs on every failure."])
-    X -.-> Z
-    Y -.-> Z
-    W -.-> Z
-
-    classDef fixed fill:#fff3cd,stroke:#b8860b,color:#000
-    classDef poll fill:#d6ecff,stroke:#1f6fb2,color:#000
-    classDef fail fill:#f8d7da,stroke:#a71d2a,color:#000
-    classDef done fill:#d4edda,stroke:#2e7d32,color:#000
-    class D,H fixed
-    class E,F,J,JW,K,M poll
-    class X,Y,W fail
-    class N,Z done
-```
-
-Defaults for each setting, and what makes a check succeed, are in the table below the diagram.
+Defaults for each setting, and what makes a check succeed, are in the table below.
 
 With more than one name in the request (for example `example.com` and `*.example.com`), every record is created first, ① runs once for all of them, ② runs for each name in turn, and all challenges are submitted together before ④ waits for each.
 

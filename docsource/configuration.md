@@ -74,8 +74,7 @@ Each plugin's own repository is the source of truth for its supported authentica
 
 </details>
 
-<details>
-<summary><strong>⏱ DNS Propagation Logic</strong></summary>
+### ⏱ DNS Propagation Logic
 
 Before submitting an ACME challenge, the plugin checks that the **exact** TXT value is visible in DNS. This applies to every DNS provider plugin, including on-premise ones such as Infoblox and RFC 2136.
 
@@ -188,12 +187,10 @@ Enrollment is synchronous: the Gateway's caller waits for the certificate. Keyfa
 ```text
 EnrollmentTimeBudgetSeconds    = 90
 DnsPropagationDelaySeconds     = 0
-DnsVerificationAttempts        = 6     (x 5s = up to 25s of waiting)
+DnsVerificationAttempts        = 6     (5s apart, first at once = up to 25s of waiting)
 PostVerificationDelaySeconds   = 10
 ChallengePollingAttempts       = 15    (x 2s = up to 30s)
 ```
-
-</details>
 
 <details>
 <summary><strong>🔗 CNAME Delegation (Proxy) Lookup</strong></summary>

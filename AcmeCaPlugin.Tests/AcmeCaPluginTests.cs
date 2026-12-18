@@ -736,7 +736,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Tests
             using var server = new FakeAcmeServer { AuthzStatus = "pending" };
 
             var (result, validator) = await EnrollPending(server, dnsDelay: 60,
-                extra: Settings(("EnrollmentTimeBudgetSeconds", 30)));
+                extra: Settings(("EnrollmentTimeBudgetSeconds", 30), ("PendingAfterSeconds", 0)));
 
             Assert.Equal((int)Keyfactor.PKI.Enums.EJBCA.EndEntityStatus.FAILED, result.Status);
             Assert.Contains("time budget of 30s exhausted at step 'InitialPropagationDelay'", result.StatusMessage);

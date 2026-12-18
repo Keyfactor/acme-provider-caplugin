@@ -9,10 +9,11 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Tests
         {
             var annotations = AcmeCaPluginConfig.GetPluginAnnotations();
 
-            Assert.Equal(19, annotations.Count);
+            Assert.Equal(22, annotations.Count);
             foreach (var key in new[] { "DnsVerificationMode", "DnsVerificationAttempts", "DnsVerificationIntervalSeconds",
                 "PostVerificationDelaySeconds", "DnsVerificationFailureAction", "ChallengePollingAttempts",
-                "ChallengePollingIntervalSeconds", "OrderPollingAttempts", "OrderPollingIntervalSeconds", "EnrollmentTimeBudgetSeconds" })
+                "ChallengePollingIntervalSeconds", "OrderPollingAttempts", "OrderPollingIntervalSeconds", "EnrollmentTimeBudgetSeconds",
+                "PendingAfterSeconds", "PendingOrderTimeoutMinutes", "PendingRetentionDays" })
             {
                 Assert.True(annotations.ContainsKey(key), key);
             }

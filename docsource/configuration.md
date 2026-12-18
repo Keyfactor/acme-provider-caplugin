@@ -44,11 +44,15 @@ Each plugin repository documents its own supported authentication methods and co
 5. Remove the challenge TXT records (this also runs on every failure path).
 6. Download the signed certificate from ACME provider.
 7. Return PEM certificate to the Gateway.
+
+If steps 3-6 aren't done after PendingAfterSeconds (default 70), the plugin returns the
+request as pending, finishes steps 3-6 in the background, and the next CA sync delivers
+the certificate (see Pending Enrollments below).
 ```
 
 The plugin uses a modular design that separates ACME communication logic and DNS challenge automation, allowing for future extensibility in both areas.
 
-> ⚠️ Revocation, certificate synchronization, and renewal tracking are intentionally **not implemented** in this plugin. All lifecycle tracking must be handled externally (e.g., via Keyfactor monitoring or Gateway automation).
+> ⚠️ Revocation and renewal tracking are intentionally **not implemented** in this plugin. Certificate synchronization only delivers certificates for enrollments that were returned as pending; it does not import other certificates from the CA.
 
 ## Compatibility
 
@@ -143,7 +147,9 @@ The plugin then polls the listed servers until every one returns the exact TXT v
 
 #### Staying within the caller's timeout
 
-Enrollment is synchronous: the Gateway's caller waits for the certificate. Keyfactor Command's request to the Gateway times out after **100 seconds**, regardless of the workflow step timeout. Set `EnrollmentTimeBudgetSeconds` below that limit so a slow enrollment fails with a message naming the step, instead of being cut off. For example:
+Keyfactor Command's request to the Gateway times out after **100 seconds**, regardless of the workflow step timeout. By default the plugin handles this with **pending enrollments** (see below): after `PendingAfterSeconds` (70) it returns the request as pending and finishes it in the background.
+
+If pending enrollments are off (`PendingAfterSeconds = 0`), enrollment is synchronous. Set `EnrollmentTimeBudgetSeconds` below Command's limit so a slow enrollment fails with a message naming the step, instead of being cut off. For example:
 
 ```text
 EnrollmentTimeBudgetSeconds    = 90
@@ -238,9 +244,30 @@ You can configure **multiple DNS provider plugins** and the Gateway selects the 
 </details>
 
 <details>
-<summary><strong>🚫 No Offline Challenge Retry (Initial Release)</strong></summary>
+<summary><strong>⏳ Pending Enrollments (Deferred Issuance)</strong></summary>
 
-There is **no background or offline retry**. Certificate sync and single-record lookup are not supported, so an order that isn't ready when the plugin stops waiting is not picked up later: the request fails and must be retried. Increase `DnsVerificationAttempts`, `ChallengePollingAttempts` or `OrderPollingAttempts` if your DNS or CA needs longer, within the caller's timeout (see **Staying within the caller's timeout**).
+Some ACME CAs take longer to validate a domain than Keyfactor Command waits for the Gateway (100 seconds). Instead of failing those requests, the plugin returns them as **pending** and finishes them in the background.
+
+1. The enrollment works on the order for up to `PendingAfterSeconds` (default 70). If the certificate is ready by then, it is returned as usual.
+2. Otherwise the request is returned to Command as pending (status `EXTERNALVALIDATION`), with the order's CA request ID. For PFX enrollments, Command keeps the private key while the request is pending.
+3. The plugin keeps working on the order for up to `PendingOrderTimeoutMinutes` (default 60): DNS checks, challenge, finalize and download, with the same settings as any enrollment. DNS challenge records are removed when it finishes.
+4. The next **CA sync** delivers the certificate, and Command attaches it to the pending request. If the order fails, sync reports the request as failed.
+
+The plugin only issues the certificate if its public key matches the request's CSR.
+
+**Where the state is kept.** Each pending order is a small JSON file under `<storage>/PendingOrders/<ACME server host>/`, next to the ACME accounts. The storage root is `AccountStoragePath`, else the `KEYFACTOR_ACME_STORAGE_PATH` environment variable, else the default account path. The files contain public data only: the CSR, the issued certificate, ACME URLs and status. Finished entries are removed `PendingRetentionDays` (default 7) after they are delivered.
+
+**Restarts.** If the Gateway restarts while an order is pending, the next sync picks the order up from where the CA has it and finishes it. That only works if the storage survives the restart; see **Container Deployment**.
+
+**When it's unavailable.** If the storage can't be written, the plugin logs an error and enrollments wait for the certificate, as with `PendingAfterSeconds = 0`.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `PendingAfterSeconds` | 70 | Seconds before an unfinished enrollment is returned as pending. Must be below 100. `0` turns pending enrollments off. |
+| `PendingOrderTimeoutMinutes` | 60 | How long a pending order keeps trying, from the enrollment. |
+| `PendingRetentionDays` | 7 | How long a finished entry stays in storage after sync delivered it. |
+
+How quickly a pending certificate arrives depends on how often the CA sync runs.
 
 </details>
 
@@ -473,12 +500,8 @@ This section outlines all required ports, file access, permissions, and validati
 <summary><strong>🌐 DNS Propagation Check Behavior</strong></summary>
 
 - **Behavior**:
-  - DNS visibility is checked during the interactive enrollment only, using the settings described in **DNS Propagation Logic**.
-  - If the record isn't visible after `DnsVerificationAttempts` checks, the request fails without submitting the challenge (unless `DnsVerificationFailureAction` is `Submit`). No deferred background polling occurs.
-  - There is **no offline retry mechanism** (e.g., for sync jobs) to pick up completed validations that succeeded after a delay.
-
-- **Future Considerations**:
-  - Support for file-based or database-backed challenge persistence may be added to allow background sync to re-check and finalize challenge state.
+  - DNS visibility is checked with the settings described in **DNS Propagation Logic**, during the enrollment or, for a pending enrollment, in the background.
+  - If the record isn't visible after `DnsVerificationAttempts` checks, the request fails without submitting the challenge (unless `DnsVerificationFailureAction` is `Submit`). For a pending enrollment, sync then reports the request as failed.
 
 </details>
 
@@ -491,7 +514,13 @@ This section covers configuration options specific to containerized deployments 
 <details>
 <summary><strong>📁 Configurable Account Storage Path</strong></summary>
 
-By default, the plugin stores ACME accounts in `%APPDATA%\AcmeAccounts` on Windows. In containerized environments, use the `AccountStoragePath` configuration option:
+The plugin stores ACME accounts and pending orders under one storage root, chosen in this order:
+
+1. The CA's `AccountStoragePath` setting.
+2. The `KEYFACTOR_ACME_STORAGE_PATH` environment variable on the Gateway. In Kubernetes this is the easiest option: set it once in the pod spec for every ACME CA.
+3. `%APPDATA%\AcmeAccounts` on Windows, or `./AcmeAccounts` where `%APPDATA%` isn't set.
+
+In containerized environments, point it at a mounted volume:
 
 | Environment | Recommended Path |
 |-------------|------------------|
@@ -514,22 +543,42 @@ DNS provider credentials in containerized environments are handled by each **DNS
 
 When deploying in Kubernetes:
 
-1. **Persistent Storage**: Use a PersistentVolumeClaim for `AccountStoragePath` to preserve ACME accounts across pod restarts.
-2. **Cloud Provider Identity**: Leverage Workload Identity (GKE), IAM Roles for Service Accounts (EKS), or Pod Identity (AKS) for DNS provider authentication.
+1. **Persistent storage is required for pending enrollments.** A pod's own filesystem is lost when the pod restarts or is rescheduled, and isn't shared between replicas. A pending certificate stored there can be lost, and every restart registers a new ACME account. The plugin logs a warning at startup when it detects a container (`KUBERNETES_SERVICE_HOST` or `DOTNET_RUNNING_IN_CONTAINER`) and the storage root is the default path.
+2. **Access mode.**
+   - **One replica:** `ReadWriteOnce` is enough.
+   - **More than one replica:** use `ReadWriteMany` (Azure Files, Amazon EFS, NFS). A pending order can be finished, or delivered by sync, on a different replica than the one that received the request.
+   - Replicas coordinate through lease files with expiry times, so pod clocks must be NTP-synced. That's standard on managed Kubernetes.
+3. **Read-only root filesystem:** if the pod uses `readOnlyRootFilesystem: true`, the volume is the only writable place. Without it, the plugin logs an error and enrollments wait synchronously.
+4. **Permissions:** the volume must be writable by the Gateway container's user (set `fsGroup` for non-root pods). It holds ACME account private keys, so restrict access to it and set `SignerEncryptionPhrase`.
+5. **Cloud Provider Identity:** Leverage Workload Identity (GKE), IAM Roles for Service Accounts (EKS), or Pod Identity (AKS) for DNS provider authentication.
 
-**Example PersistentVolumeClaim:**
+**Example:**
 ```yaml
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: acme-accounts
+  name: anyca-gateway-acme
 spec:
   accessModes:
-    - ReadWriteOnce
+    - ReadWriteMany        # ReadWriteOnce for a single replica
   resources:
     requests:
-      storage: 100Mi
+      storage: 1Gi
+---
+# In the Gateway deployment's pod spec:
+#   env:
+#     - name: KEYFACTOR_ACME_STORAGE_PATH
+#       value: /var/lib/keyfactor/acme
+#   volumeMounts:
+#     - name: acme-storage
+#       mountPath: /var/lib/keyfactor/acme
+#   volumes:
+#     - name: acme-storage
+#       persistentVolumeClaim:
+#         claimName: anyca-gateway-acme
 ```
+
+> The architecture team plans persistent storage in the Gateway framework itself. Until then, this volume is how the plugin's state survives restarts.
 
 </details>
 

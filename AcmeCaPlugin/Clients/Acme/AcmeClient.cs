@@ -675,7 +675,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Clients.Acme
         /// <param name="orderDetails">Order to monitor</param>
         /// <param name="targetStatus">Status to wait for</param>
         /// <param name="negate">If true, wait until status is NOT the target</param>
-        private async Task WaitForOrderStatusAsync(OrderDetails orderDetails, string targetStatus, EnrollmentBudget budget, bool negate = false)
+        internal async Task WaitForOrderStatusAsync(OrderDetails orderDetails, string targetStatus, EnrollmentBudget budget, bool negate = false)
         {
             if (string.IsNullOrEmpty(orderDetails.OrderUrl))
             {

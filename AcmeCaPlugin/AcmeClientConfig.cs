@@ -41,5 +41,10 @@
         // 0 or empty = no limit
         public int? EnrollmentTimeBudgetSeconds { get; set; } = null;
 
+        // Deferred issuance. Null means "use the default".
+        public int? PendingAfterSeconds { get; set; } = null;
+        public int? PendingOrderTimeoutMinutes { get; set; } = null;
+        public int? PendingRetentionDays { get; set; } = null;
+
     }
 }

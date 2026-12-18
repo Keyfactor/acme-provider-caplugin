@@ -54,7 +54,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
                 // Container Deployment
                 ["AccountStoragePath"] = new PropertyConfigInfo()
                 {
-                    Comments = "Path for ACME account storage. Defaults to %APPDATA%\\AcmeAccounts on Windows or ./AcmeAccounts in containers.",
+                    Comments = "Path for ACME accounts and pending orders. Defaults to the KEYFACTOR_ACME_STORAGE_PATH environment variable if set, otherwise %APPDATA%\\AcmeAccounts on Windows or ./AcmeAccounts in containers. In Kubernetes, point this (or the environment variable) at a persistent volume, shared (ReadWriteMany) if the Gateway runs more than one replica.",
                     Hidden = false,
                     DefaultValue = "",
                     Type = "String"
@@ -144,9 +144,31 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
                 },
                 ["EnrollmentTimeBudgetSeconds"] = new PropertyConfigInfo()
                 {
-                    Comments = "Optional limit on the total time of one enrollment. When set, the enrollment fails with a message naming the step instead of being cut off by the caller's timeout (Command times out after 100 seconds). 0 = no limit.",
+                    Comments = "Optional limit on the total time of one enrollment. When set, the enrollment fails with a message naming the step instead of being cut off by the caller's timeout (Command times out after 100 seconds). 0 = no limit. Ignored while PendingAfterSeconds is on.",
                     Hidden = false,
                     DefaultValue = "0",
+                    Type = "Number"
+                },
+                // Deferred issuance
+                ["PendingAfterSeconds"] = new PropertyConfigInfo()
+                {
+                    Comments = "Seconds an enrollment waits for the CA before returning the request as pending. The order is saved and finished in the background, and the certificate is delivered by the next CA sync. Must be less than 100 (Command's timeout). 0 = off: wait for the certificate, as before 2.1.0.",
+                    Hidden = false,
+                    DefaultValue = EnrollmentSettings.DefaultPendingAfterSeconds.ToString(),
+                    Type = "Number"
+                },
+                ["PendingOrderTimeoutMinutes"] = new PropertyConfigInfo()
+                {
+                    Comments = "Minutes a pending order may keep trying, counted from the enrollment. After that it is reported as failed.",
+                    Hidden = false,
+                    DefaultValue = EnrollmentSettings.DefaultPendingOrderTimeoutMinutes.ToString(),
+                    Type = "Number"
+                },
+                ["PendingRetentionDays"] = new PropertyConfigInfo()
+                {
+                    Comments = "Days a finished pending order stays in storage after it was delivered by sync.",
+                    Hidden = false,
+                    DefaultValue = EnrollmentSettings.DefaultPendingRetentionDays.ToString(),
                     Type = "Number"
                 }
 

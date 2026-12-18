@@ -72,16 +72,21 @@ Each plugin repository documents its own supported authentication methods and co
    a. Retrieve DNS-01 challenge.
    b. Resolve any CNAME delegation: follow the CNAME chain from `_acme-challenge.<domain>` to its terminal target (see CNAME Delegation below).
    c. Select the DNS provider plugin for the zone that owns the (resolved) record name and publish the challenge TXT record there.
-   d. Wait for DNS propagation and validate record.
-   e. Notify ACME provider to trigger validation.
+   d. Confirm the exact TXT value is visible on the verification DNS server(s), then wait PostVerificationDelaySeconds.
+   e. Notify ACME provider to trigger validation, and wait until each challenge is valid or invalid.
 4. Once all challenges are valid, finalize the order using CSR.
-5. Download the signed certificate from ACME provider.
-6. Return PEM certificate to the Gateway.
+5. Remove the challenge TXT records (this also runs on every failure path).
+6. Download the signed certificate from ACME provider.
+7. Return PEM certificate to the Gateway.
+
+If steps 3-6 aren't done after PendingAfterSeconds (default 70), the plugin returns the
+request as pending, finishes steps 3-6 in the background, and the next CA sync delivers
+the certificate (see Pending Enrollments below).
 ```
 
 The plugin uses a modular design that separates ACME communication logic and DNS challenge automation, allowing for future extensibility in both areas.
 
-> ⚠️ Revocation, certificate synchronization, and renewal tracking are intentionally **not implemented** in this plugin. All lifecycle tracking must be handled externally (e.g., via Keyfactor monitoring or Gateway automation).
+> ⚠️ Revocation and renewal tracking are intentionally **not implemented** in this plugin. Certificate synchronization only delivers certificates for enrollments that were returned as pending; it does not import other certificates from the CA.
 
 ## Compatibility
 
@@ -111,14 +116,86 @@ Each plugin's own repository is the source of truth for its supported authentica
 
 </details>
 
-<details>
-<summary><strong>⏱ DNS Propagation Logic</strong></summary>
+### ⏱ DNS Propagation Logic
 
-Before submitting ACME challenges, the plugin verifies DNS propagation using multiple public resolvers (Google, Cloudflare, OpenDNS, Quad9). A record must be visible on **at least 3 servers** to proceed, with up to **3 retries** spaced by 10 seconds.
+Before submitting an ACME challenge, the plugin checks that the **exact** TXT value is visible in DNS. This applies to every DNS provider plugin, including on-premise ones such as Infoblox and RFC 2136.
 
-This logic is handled by the `DnsVerificationHelper` class and ensures a high-confidence validation before proceeding.
+An enrollment goes through five timed phases, numbered ① to ⑤ in the flowchart and the table below. Two of them are **fixed waits** that always take their full time (① and ③, yellow in the flowchart). The other three are **polling loops** that stop as soon as the thing they wait for has happened (②, ④ and ⑤, blue). A polling loop has two settings: **attempts** is how many times it checks, and **interval** is how long it waits between checks.
 
-</details>
+**Diagrams** (each opens on its own page, at full width):
+
+- [How an enrollment spends its time](docs/dns-timing.md): a flowchart of the five phases, which setting controls each, and where an enrollment can fail.
+- [A captured enrollment, step by step](docs/sample-enrollment-timing.md): a real `ConfiguredOnly` run with the Infoblox plugin, timed against those phases from a packet capture.
+
+Defaults for each setting, and what makes a check succeed, are in the table below.
+
+With more than one name in the request (for example `example.com` and `*.example.com`), every record is created first, ① runs once for all of them, ② runs for each name in turn, and all challenges are submitted together before ④ waits for each.
+
+#### What each setting waits for, and when to change it
+
+| | Phase | Settings | Default | Longest wait | What it waits for | Change it when |
+|---|---|---|---|---|---|---|
+| ① | Initial delay | `DnsPropagationDelaySeconds` | empty: **0** in `ConfiguredOnly`, **60** in `Auto` and `Public` | the value, every time | Nothing. A fixed pause before the first DNS check. | Rarely needed: ② already waits for the record. Set it only if your DNS provider reports success before any server holds the record. |
+| ② | DNS check | `DnsVerificationAttempts`<br/>`DnsVerificationIntervalSeconds` | 6<br/>5 s | (attempts − 1) × interval, per name: **25 s**. The first check runs at once. | Your verification servers returning the exact TXT value. | The enrollment fails with *"TXT record … was not visible on …"*. Typical causes: secondaries that receive the change by zone transfer, or a DNS service that reloads slowly. Raise the attempts first. |
+| ③ | Post-verification delay | `PostVerificationDelaySeconds` | 10 s | the value, every time | Nothing. A fixed pause between "our servers see it" and "ask the CA to look". | ② passes but the CA reports *"No TXT record found"*. The CA reads your zone from different servers (secondaries, anycast nodes, a public view) that update later. |
+| ④ | Challenge polling | `ChallengePollingAttempts`<br/>`ChallengePollingIntervalSeconds` | 15<br/>2 s | attempts × interval, per name: **30 s** | The CA finishing its own DNS lookup: `valid` or `invalid`. | The enrollment fails with *"Challenge was still 'pending' after … poll(s)"*: the CA is slow to validate. |
+| ⑤ | Order polling | `OrderPollingAttempts`<br/>`OrderPollingIntervalSeconds` | 30<br/>2 s | attempts × interval, for each of the two rounds: up to **2 × 60 s** | The CA marking the order ready, then issuing the certificate. Usually immediate. | The enrollment fails with *"The order was still '…' after waiting about …"*: the CA is slow to issue. |
+| | Overall limit | `EnrollmentTimeBudgetSeconds` | 0 (no limit) | caps all of the above | | Always, in Keyfactor Command: set it below Command's 100-second timeout (see below). The error then names the step that ran out of time: *"Enrollment time budget of …s exhausted at step '…'"*. |
+
+Reading the numbers:
+
+- **Attempts × interval sets the longest wait, not the usual one.** A loop stops at the first success: a record that is visible at once costs one DNS query, not 25 seconds.
+- **② checks before its first wait; ④ and ⑤ wait before each check.** That is why their longest waits are (attempts − 1) × interval and attempts × interval respectively.
+- **Prefer more attempts to a longer interval.** Six checks 5 seconds apart (25 s) and four checks 10 seconds apart (30 s) cover about the same time, but the first notices the record within 5 seconds of it appearing, the second only within 10.
+- **The fixed waits, ① and ③, are paid on every enrollment.** With the defaults in `Auto` mode they add 70 seconds; in `ConfiguredOnly` mode, 10 seconds.
+- **The longest waits add up to more than Command allows.** For one name with the defaults, the sum is 245 seconds in `Auto` mode and 185 in `ConfiguredOnly`, against Command's 100-second timeout. A normal enrollment uses only a fraction of that, but a slow DNS server or CA can exceed it; set `EnrollmentTimeBudgetSeconds` so the error is clear.
+
+If the record never becomes visible, the enrollment fails **without** submitting the challenge (a CA attempt with a missing record would fail anyway). Set `DnsVerificationFailureAction` to `Submit` to submit anyway, for example with split-horizon DNS where the verification server can't see the record.
+
+Every DNS check and challenge poll is recorded in the enrollment's flow summary, for example:
+
+```text
+[OK]   DnsCheck:www.example.com#1 - 0/2 found (need 2): 10.0.0.53:53=absent, 10.0.1.53:53=absent
+[OK]   DnsCheck:www.example.com#2 - 2/2 found (need 2): 10.0.0.53:53=found, 10.0.1.53:53=found
+[OK]   DnsVerified:www.example.com - _acme-challenge.www.example.com after 2 attempt(s)
+[OK]   ChallengeStatus:www.example.com#1 - valid
+```
+
+#### Choosing the verification servers
+
+| `DnsVerificationMode` | Servers used |
+|---|---|
+| `Auto` (default) | `DnsVerificationServer` if set, otherwise public resolvers. |
+| `ConfiguredOnly` | Only `DnsVerificationServer`. Public resolvers are **never** contacted. Initialization fails if no server is set. |
+| `Public` | Always public resolvers. |
+
+`DnsVerificationServer` accepts a comma-separated list of IPv4 addresses, `IP:port`, IPv6 addresses, `[IPv6]:port` and hostnames (resolved with the system resolver at each enrollment). A value that can't be parsed or resolved is an error; the plugin never falls back to public resolvers silently. The same servers are used to resolve CNAME delegation.
+
+#### Restricted networks
+
+If the Gateway can reach the DNS provider and the ACME CA but not public DNS resolvers:
+
+```text
+DnsVerificationMode        = ConfiguredOnly
+DnsVerificationServer      = 10.0.0.53, 10.0.1.53     (servers that answer for the challenge zone)
+DnsPropagationDelaySeconds = (empty: 0 in this mode, so polling starts at once)
+```
+
+The plugin then polls the listed servers until every one returns the exact TXT value, waits `PostVerificationDelaySeconds`, and only then asks the CA to validate. This confirms what your internal servers see. If the ACME CA resolves the zone from elsewhere, for example from a public DNS view, it can still miss the record, so give `PostVerificationDelaySeconds` enough time for your zone transfers.
+
+#### Staying within the caller's timeout
+
+Keyfactor Command's request to the Gateway times out after **100 seconds**, regardless of the workflow step timeout. By default the plugin handles this with **pending enrollments** (see below): after `PendingAfterSeconds` (70) it returns the request as pending and finishes it in the background.
+
+If pending enrollments are off (`PendingAfterSeconds = 0`), enrollment is synchronous. Set `EnrollmentTimeBudgetSeconds` below Command's limit so a slow enrollment fails with a message naming the step, instead of being cut off. For example:
+
+```text
+EnrollmentTimeBudgetSeconds    = 90
+DnsPropagationDelaySeconds     = 0
+DnsVerificationAttempts        = 6     (5s apart, first at once = up to 25s of waiting)
+PostVerificationDelaySeconds   = 10
+ChallengePollingAttempts       = 15    (x 2s = up to 30s)
+```
 
 <details>
 <summary><strong>🔗 CNAME Delegation (Proxy) Lookup</strong></summary>
@@ -168,7 +245,7 @@ Resolution + placement:
   ACME CA queries _acme-challenge.www.example.com, follows the CNAMEs, finds the TXT ✅
 ```
 
-> ℹ️ **Private/internal delegation zones:** set `DnsVerificationServer` to your authoritative DNS server IP. The `CnameResolver` honors it for the CNAME lookups; otherwise public resolvers (Google, Cloudflare, Quad9) are used.
+> ℹ️ **Private/internal delegation zones:** set `DnsVerificationServer` to DNS servers that answer for the delegation zone. The CNAME lookups use the same servers as TXT verification (see **DNS Propagation Logic**).
 
 </details>
 
@@ -184,7 +261,7 @@ Authentication methods and required configuration keys are specific to each DNS 
 
 On-premise and private DNS support (e.g. RFC 2136 dynamic updates against BIND/PowerDNS with TSIG) is provided by the corresponding DNS provider plugin — see its repository under the [`-dnsplugin` list](https://github.com/orgs/Keyfactor/repositories?q=-dnsplugin) for TSIG key generation, server/zone settings, and setup examples.
 
-> ⚠️ **Private DNS Zones:** For private/local DNS zones (e.g., `.local`) that are not reachable via public resolvers, set `DnsVerificationServer` to your authoritative DNS server IP. This ACME plugin uses it both to verify TXT record propagation and to resolve CNAME delegation chains.
+> ⚠️ **Private DNS Zones:** For private/local DNS zones (e.g., `.local`) that are not reachable via public resolvers, set `DnsVerificationServer` to DNS servers that answer for the zone, and consider `DnsVerificationMode = ConfiguredOnly`. The plugin uses these servers both to confirm the TXT record is visible and to resolve CNAME delegation chains. Private DNS providers are verified the same way as public ones.
 
 </details>
 
@@ -205,11 +282,30 @@ You can configure **multiple DNS provider plugins** and the Gateway selects the 
 </details>
 
 <details>
-<summary><strong>🚫 No Offline Challenge Retry (Initial Release)</strong></summary>
+<summary><strong>⏳ Pending Enrollments (Deferred Issuance)</strong></summary>
 
-In this initial release, there is **no background or offline retry** for ACME challenges that timeout. If DNS propagation takes too long and the challenge is not verified in time, the certificate **request will fail immediately**.
+Some ACME CAs take longer to validate a domain than Keyfactor Command waits for the Gateway (100 seconds). Instead of failing those requests, the plugin returns them as **pending** and finishes them in the background.
 
-> ⚠️ However, in testing across all supported DNS providers and ACME services (e.g., Let's Encrypt, Google CAS, ZeroSSL, Buypass), propagation has been fast enough to avoid these timeouts in all observed cases.
+1. The enrollment works on the order for up to `PendingAfterSeconds` (default 70). If the certificate is ready by then, it is returned as usual.
+2. Otherwise the request is returned to Command as pending (status `EXTERNALVALIDATION`), with the order's CA request ID. For PFX enrollments, Command keeps the private key while the request is pending.
+3. The plugin keeps working on the order for up to `PendingOrderTimeoutMinutes` (default 60): DNS checks, challenge, finalize and download, with the same settings as any enrollment. DNS challenge records are removed when it finishes.
+4. The next **CA sync** delivers the certificate, and Command attaches it to the pending request. If the order fails, sync reports the request as failed.
+
+The plugin only issues the certificate if its public key matches the request's CSR.
+
+**Where the state is kept.** Each pending order is a small JSON file under `<storage>/PendingOrders/<ACME server host>/`, next to the ACME accounts. The storage root is `AccountStoragePath`, else the `KEYFACTOR_ACME_STORAGE_PATH` environment variable, else the default account path. The files contain public data only: the CSR, the issued certificate, ACME URLs and status. Finished entries are removed `PendingRetentionDays` (default 7) after they are delivered.
+
+**Restarts.** If the Gateway restarts while an order is pending, the next sync picks the order up from where the CA has it and finishes it. That only works if the storage survives the restart; see **Container Deployment**.
+
+**When it's unavailable.** If the storage can't be written, the plugin logs an error and enrollments wait for the certificate, as with `PendingAfterSeconds = 0`.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `PendingAfterSeconds` | 70 | Seconds before an unfinished enrollment is returned as pending. Must be below 100. `0` turns pending enrollments off. |
+| `PendingOrderTimeoutMinutes` | 60 | How long a pending order keeps trying, from the enrollment. |
+| `PendingRetentionDays` | 7 | How long a finished entry stays in storage after sync delivered it. |
+
+How quickly a pending certificate arrives depends on how often the CA sync runs.
 
 </details>
 
@@ -441,13 +537,9 @@ This section outlines all required ports, file access, permissions, and validati
 <details>
 <summary><strong>🌐 DNS Propagation Check Behavior</strong></summary>
 
-- **Initial Release Behavior**:
-  - DNS challenge propagation is checked during the interactive enrollment phase only.
-  - If propagation takes too long (> 60s), the request will fail. No deferred background polling occurs.
-  - There is **no offline retry mechanism** (e.g., for sync jobs) to pick up completed validations that succeeded after a delay.
-
-- **Future Considerations**:
-  - Support for file-based or database-backed challenge persistence may be added to allow background sync to re-check and finalize challenge state.
+- **Behavior**:
+  - DNS visibility is checked with the settings described in **DNS Propagation Logic**, during the enrollment or, for a pending enrollment, in the background.
+  - If the record isn't visible after `DnsVerificationAttempts` checks, the request fails without submitting the challenge (unless `DnsVerificationFailureAction` is `Submit`). For a pending enrollment, sync then reports the request as failed.
 
 </details>
 
@@ -460,7 +552,13 @@ This section covers configuration options specific to containerized deployments 
 <details>
 <summary><strong>📁 Configurable Account Storage Path</strong></summary>
 
-By default, the plugin stores ACME accounts in `%APPDATA%\AcmeAccounts` on Windows. In containerized environments, use the `AccountStoragePath` configuration option:
+The plugin stores ACME accounts and pending orders under one storage root, chosen in this order:
+
+1. The CA's `AccountStoragePath` setting.
+2. The `KEYFACTOR_ACME_STORAGE_PATH` environment variable on the Gateway. In Kubernetes this is the easiest option: set it once in the pod spec for every ACME CA.
+3. `%APPDATA%\AcmeAccounts` on Windows, or `./AcmeAccounts` where `%APPDATA%` isn't set.
+
+In containerized environments, point it at a mounted volume:
 
 | Environment | Recommended Path |
 |-------------|------------------|
@@ -483,22 +581,42 @@ DNS provider credentials in containerized environments are handled by each **DNS
 
 When deploying in Kubernetes:
 
-1. **Persistent Storage**: Use a PersistentVolumeClaim for `AccountStoragePath` to preserve ACME accounts across pod restarts.
-2. **Cloud Provider Identity**: Leverage Workload Identity (GKE), IAM Roles for Service Accounts (EKS), or Pod Identity (AKS) for DNS provider authentication.
+1. **Persistent storage is required for pending enrollments.** A pod's own filesystem is lost when the pod restarts or is rescheduled, and isn't shared between replicas. A pending certificate stored there can be lost, and every restart registers a new ACME account. The plugin logs a warning at startup when it detects a container (`KUBERNETES_SERVICE_HOST` or `DOTNET_RUNNING_IN_CONTAINER`) and the storage root is the default path.
+2. **Access mode.**
+   - **One replica:** `ReadWriteOnce` is enough.
+   - **More than one replica:** use `ReadWriteMany` (Azure Files, Amazon EFS, NFS). A pending order can be finished, or delivered by sync, on a different replica than the one that received the request.
+   - Replicas coordinate through lease files with expiry times, so pod clocks must be NTP-synced. That's standard on managed Kubernetes.
+3. **Read-only root filesystem:** if the pod uses `readOnlyRootFilesystem: true`, the volume is the only writable place. Without it, the plugin logs an error and enrollments wait synchronously.
+4. **Permissions:** the volume must be writable by the Gateway container's user (set `fsGroup` for non-root pods). It holds ACME account private keys, so restrict access to it and set `SignerEncryptionPhrase`.
+5. **Cloud Provider Identity:** Leverage Workload Identity (GKE), IAM Roles for Service Accounts (EKS), or Pod Identity (AKS) for DNS provider authentication.
 
-**Example PersistentVolumeClaim:**
+**Example:**
 ```yaml
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: acme-accounts
+  name: anyca-gateway-acme
 spec:
   accessModes:
-    - ReadWriteOnce
+    - ReadWriteMany        # ReadWriteOnce for a single replica
   resources:
     requests:
-      storage: 100Mi
+      storage: 1Gi
+---
+# In the Gateway deployment's pod spec:
+#   env:
+#     - name: KEYFACTOR_ACME_STORAGE_PATH
+#       value: /var/lib/keyfactor/acme
+#   volumeMounts:
+#     - name: acme-storage
+#       mountPath: /var/lib/keyfactor/acme
+#   volumes:
+#     - name: acme-storage
+#       persistentVolumeClaim:
+#         claimName: anyca-gateway-acme
 ```
+
+> The architecture team plans persistent storage in the Gateway framework itself. Until then, this volume is how the plugin's state survives restarts.
 
 </details>
 
@@ -623,8 +741,22 @@ spec:
         * **EabKid** - External Account Binding Key ID (optional)
         * **EabHmacKey** - External Account Binding HMAC key (optional)
         * **SignerEncryptionPhrase** - Used to encrypt singer information when account is saved to disk (optional)
-        * **AccountStoragePath** - Path for ACME account storage. Defaults to %APPDATA%\AcmeAccounts on Windows or ./AcmeAccounts in containers.
-        * **DnsVerificationServer** - DNS server used to verify TXT record propagation and to resolve CNAME delegation chains. For private/local DNS zones, set this to your authoritative DNS server IP (e.g., 10.3.10.37). Leave empty to use public DNS servers (Google, Cloudflare, etc.).
+        * **AccountStoragePath** - Path for ACME accounts and pending orders. Defaults to the KEYFACTOR_ACME_STORAGE_PATH environment variable if set, otherwise %APPDATA%\AcmeAccounts on Windows or ./AcmeAccounts in containers. In Kubernetes, point this (or the environment variable) at a persistent volume, shared (ReadWriteMany) if the Gateway runs more than one replica.
+        * **DnsPropagationDelaySeconds** - Fixed wait in seconds after creating DNS records, before checking that they are visible. Leave empty for the default: 0 in ConfiguredOnly mode and 60 otherwise. Set 0 to skip the delay in any mode.
+        * **DnsVerificationServer** - DNS server(s) used to verify challenge TXT records and to resolve CNAME delegation chains. Comma-separated IPs, IP:port, [IPv6]:port or hostnames (e.g. 10.3.10.37, ns1.corp.local). When set, every listed server must return the record. Leave empty to use public resolvers (unless DnsVerificationMode is ConfiguredOnly).
+        * **DnsVerificationMode** - Auto (default): use DnsVerificationServer if set, otherwise public resolvers. ConfiguredOnly: use only DnsVerificationServer and never contact public resolvers (for restricted networks). Public: always use public resolvers.
+        * **DnsVerificationAttempts** - Maximum number of checks that a challenge TXT record is visible before giving up. Default 6.
+        * **DnsVerificationIntervalSeconds** - Seconds between DNS verification checks. Default 5.
+        * **PostVerificationDelaySeconds** - Seconds to wait after the TXT record is confirmed visible, before asking the CA to validate. Default 10.
+        * **DnsVerificationFailureAction** - Fail (default): fail the enrollment without submitting the challenge if the record is never confirmed. Submit: submit the challenge anyway (for split-horizon DNS).
+        * **ChallengePollingAttempts** - Maximum number of polls of a submitted challenge for its result. TXT records are kept until the challenge is final. Default 15.
+        * **ChallengePollingIntervalSeconds** - Seconds between challenge status polls. Default 2.
+        * **OrderPollingAttempts** - Maximum number of order status polls while waiting for the order to become ready and for the certificate to be issued. Default 30.
+        * **OrderPollingIntervalSeconds** - Seconds between order status polls. Default 2.
+        * **EnrollmentTimeBudgetSeconds** - Optional limit on the total time of one enrollment. When set, the enrollment fails with a message naming the step instead of being cut off by the caller's timeout (Command times out after 100 seconds). 0 (default) = no limit. Ignored while PendingAfterSeconds is on.
+        * **PendingAfterSeconds** - Seconds an enrollment waits for the CA before returning the request as pending. The order is saved and finished in the background, and the certificate is delivered by the next CA sync. Must be less than 100 (Command's timeout). Default 70. 0 = off: wait for the certificate, as before 2.1.0.
+        * **PendingOrderTimeoutMinutes** - Minutes a pending order may keep trying, counted from the enrollment. After that it is reported as failed. Default 60.
+        * **PendingRetentionDays** - Days a finished pending order stays in storage after it was delivered by sync. Default 7.
 
 2. Define [Certificate Profiles](https://software.keyfactor.com/Guides/AnyCAGatewayREST/Content/AnyCAGatewayREST/AddCP-Gateway.htm) and [Certificate Templates](https://software.keyfactor.com/Guides/AnyCAGatewayREST/Content/AnyCAGatewayREST/AddCA-Gateway.htm) for the Certificate Authority as required. One Certificate Profile must be defined per Certificate Template. It's recommended that each Certificate Profile be named after the Product ID. The Acme plugin supports the following product IDs:
 

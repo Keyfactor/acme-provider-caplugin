@@ -47,7 +47,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
         public void Step(string name, string detail = null)
         {
             var step = new FlowStep { Name = name, Detail = detail, Status = StepStatus.Success };
-            _steps.Add(step);
+            lock (_steps) _steps.Add(step);
             var prefix = GetPrefix();
             if (detail != null)
                 _logger.LogTrace("[FLOW:{FlowName}] {Prefix}[OK] {StepName} - {Detail}", _flowName, prefix, name, detail);
@@ -65,7 +65,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
                 sw.Stop();
                 step.Status = StepStatus.Success;
                 step.ElapsedMs = sw.ElapsedMilliseconds;
-                _steps.Add(step);
+                lock (_steps) _steps.Add(step);
                 var prefix = GetPrefix();
                 _logger.LogTrace("[FLOW:{FlowName}] {Prefix}[OK] {StepName} ({Elapsed}ms){DetailSuffix}",
                     _flowName, prefix, name, sw.ElapsedMilliseconds, FormatDetail(detail));
@@ -76,7 +76,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
                 step.Status = StepStatus.Failed;
                 step.ElapsedMs = sw.ElapsedMilliseconds;
                 step.ErrorMessage = ex.Message;
-                _steps.Add(step);
+                lock (_steps) _steps.Add(step);
                 var prefix = GetPrefix();
                 _logger.LogTrace("[FLOW:{FlowName}] {Prefix}[FAIL] {StepName} ({Elapsed}ms) - {Error}",
                     _flowName, prefix, name, sw.ElapsedMilliseconds, ex.Message);
@@ -94,7 +94,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
                 sw.Stop();
                 step.Status = StepStatus.Success;
                 step.ElapsedMs = sw.ElapsedMilliseconds;
-                _steps.Add(step);
+                lock (_steps) _steps.Add(step);
                 var prefix = GetPrefix();
                 _logger.LogTrace("[FLOW:{FlowName}] {Prefix}[OK] {StepName} ({Elapsed}ms){DetailSuffix}",
                     _flowName, prefix, name, sw.ElapsedMilliseconds, FormatDetail(detail));
@@ -105,7 +105,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
                 step.Status = StepStatus.Failed;
                 step.ElapsedMs = sw.ElapsedMilliseconds;
                 step.ErrorMessage = ex.Message;
-                _steps.Add(step);
+                lock (_steps) _steps.Add(step);
                 var prefix = GetPrefix();
                 _logger.LogTrace("[FLOW:{FlowName}] {Prefix}[FAIL] {StepName} ({Elapsed}ms) - {Error}",
                     _flowName, prefix, name, sw.ElapsedMilliseconds, ex.Message);
@@ -123,7 +123,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
                 sw.Stop();
                 step.Status = StepStatus.Success;
                 step.ElapsedMs = sw.ElapsedMilliseconds;
-                _steps.Add(step);
+                lock (_steps) _steps.Add(step);
                 var prefix = GetPrefix();
                 _logger.LogTrace("[FLOW:{FlowName}] {Prefix}[OK] {StepName} ({Elapsed}ms){DetailSuffix}",
                     _flowName, prefix, name, sw.ElapsedMilliseconds, FormatDetail(detail));
@@ -135,7 +135,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
                 step.Status = StepStatus.Failed;
                 step.ElapsedMs = sw.ElapsedMilliseconds;
                 step.ErrorMessage = ex.Message;
-                _steps.Add(step);
+                lock (_steps) _steps.Add(step);
                 var prefix = GetPrefix();
                 _logger.LogTrace("[FLOW:{FlowName}] {Prefix}[FAIL] {StepName} ({Elapsed}ms) - {Error}",
                     _flowName, prefix, name, sw.ElapsedMilliseconds, ex.Message);
@@ -153,7 +153,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
                 sw.Stop();
                 step.Status = StepStatus.Success;
                 step.ElapsedMs = sw.ElapsedMilliseconds;
-                _steps.Add(step);
+                lock (_steps) _steps.Add(step);
                 var prefix = GetPrefix();
                 _logger.LogTrace("[FLOW:{FlowName}] {Prefix}[OK] {StepName} ({Elapsed}ms){DetailSuffix}",
                     _flowName, prefix, name, sw.ElapsedMilliseconds, FormatDetail(detail));
@@ -165,7 +165,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
                 step.Status = StepStatus.Failed;
                 step.ElapsedMs = sw.ElapsedMilliseconds;
                 step.ErrorMessage = ex.Message;
-                _steps.Add(step);
+                lock (_steps) _steps.Add(step);
                 var prefix = GetPrefix();
                 _logger.LogTrace("[FLOW:{FlowName}] {Prefix}[FAIL] {StepName} ({Elapsed}ms) - {Error}",
                     _flowName, prefix, name, sw.ElapsedMilliseconds, ex.Message);
@@ -176,7 +176,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
         public void Fail(string name, string reason)
         {
             var step = new FlowStep { Name = name, Status = StepStatus.Failed, ErrorMessage = reason };
-            _steps.Add(step);
+            lock (_steps) _steps.Add(step);
             var prefix = GetPrefix();
             _logger.LogTrace("[FLOW:{FlowName}] {Prefix}[FAIL] {StepName} - {Reason}", _flowName, prefix, name, reason);
         }
@@ -184,7 +184,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
         public void Skip(string name, string reason)
         {
             var step = new FlowStep { Name = name, Status = StepStatus.Skipped, Detail = reason };
-            _steps.Add(step);
+            lock (_steps) _steps.Add(step);
             var prefix = GetPrefix();
             _logger.LogTrace("[FLOW:{FlowName}] {Prefix}[SKIP] {StepName} - {Reason}", _flowName, prefix, name, reason);
         }
@@ -206,23 +206,27 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
             }
         }
 
-        public bool HasFailures => _steps.Any(s => s.Status == StepStatus.Failed);
+        // Steps can be added from a background task (deferred issuance) while the summary is read.
+        private List<FlowStep> Snapshot() { lock (_steps) return _steps.ToList(); }
+
+        public bool HasFailures => Snapshot().Any(s => s.Status == StepStatus.Failed);
 
         public string GetSummary()
         {
-            var hasFailures = HasFailures;
+            var steps = Snapshot();
+            var hasFailures = steps.Any(s => s.Status == StepStatus.Failed);
             var overallStatus = hasFailures ? "FAILED" : "OK";
-            var total = _steps.Count;
-            var succeeded = _steps.Count(s => s.Status == StepStatus.Success);
-            var failed = _steps.Count(s => s.Status == StepStatus.Failed);
-            var skipped = _steps.Count(s => s.Status == StepStatus.Skipped);
+            var total = steps.Count;
+            var succeeded = steps.Count(s => s.Status == StepStatus.Success);
+            var failed = steps.Count(s => s.Status == StepStatus.Failed);
+            var skipped = steps.Count(s => s.Status == StepStatus.Skipped);
             var elapsed = _overallStopwatch.ElapsedMilliseconds;
 
             var sb = new StringBuilder();
             sb.AppendLine($"Flow: {_flowName}  [{overallStatus}]  Total: {elapsed}ms");
             sb.AppendLine($"Steps: {total} total, {succeeded} ok, {failed} failed, {skipped} skipped");
             sb.AppendLine("----------------------------------------");
-            foreach (var step in _steps)
+            foreach (var step in steps)
             {
                 var icon = step.Status == StepStatus.Success ? "[OK]  "
                     : step.Status == StepStatus.Failed ? "[FAIL]"

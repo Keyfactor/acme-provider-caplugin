@@ -58,12 +58,17 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
     /// Keyfactor CA Plugin implementation for ACME (Automatic Certificate Management Environment) protocol
     /// Handles certificate enrollment via ACME-compliant Certificate Authorities like Let's Encrypt
     /// </summary>
-    public class AcmeCaPlugin : IAnyCAPlugin
+    public partial class AcmeCaPlugin : IAnyCAPlugin
     {
         private static readonly ILogger _logger = LogHandler.GetClassLogger<AcmeCaPlugin>();
         private IAnyCAPluginConfigProvider Config { get; set; }
         private readonly IDomainValidatorFactory _validatorFactory;
         private AcmeClientConfig _config;
+
+        // Test hooks (internal; set only by the unit tests). Null means the real implementation.
+        internal IDnsQueryClient DnsQueryClient { get; set; }
+        internal Func<string, Task<System.Net.IPAddress[]>> HostResolver { get; set; }
+        internal Func<TimeSpan, CancellationToken, Task> DelayFunc { get; set; }
 
         // Constants for better maintainability
         private const string DEFAULT_PRODUCT_ID = "default";
@@ -109,6 +114,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
             }
 
             ValidateConfigForEnrollment(_config);
+            InitializePendingStore(_config);
 
             _logger.LogInformation("IDomainValidatorFactory available - domain validators will be resolved per-domain during enrollment");
 
@@ -146,10 +152,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
                 problems.Add($"{nameof(AcmeClientConfig.EabKid)} and {nameof(AcmeClientConfig.EabHmacKey)} must both be provided together, or neither.");
             }
 
-            if (config.DnsPropagationDelaySeconds < 0)
-            {
-                problems.Add($"{nameof(AcmeClientConfig.DnsPropagationDelaySeconds)} must be >= 0 (got {config.DnsPropagationDelaySeconds}).");
-            }
+            problems.AddRange(ValidateDnsSettings(config));
 
             if (problems.Count > 0)
             {
@@ -157,6 +160,18 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
                 _logger.LogError("Configuration validation failed: {Problems}", joined);
                 throw new ArgumentException($"ACME CA connector configuration is invalid: {joined}");
             }
+        }
+
+        /// <summary>
+        /// Checks the DNS verification and polling settings, including the syntax of
+        /// DnsVerificationServer (hostnames are resolved later, at enrollment).
+        /// </summary>
+        private static List<string> ValidateDnsSettings(AcmeClientConfig config)
+        {
+            var problems = EnrollmentSettings.Validate(config);
+            var mode = EnrollmentSettings.FromConfig(config).DnsVerificationMode;
+            problems.AddRange(DnsServerSelector.Validate(mode, config.DnsVerificationServer));
+            return problems;
         }
 
         /// <summary>
@@ -281,6 +296,10 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
             if (missingFields.Count > 0)
                 throw new ArgumentException($"Missing required fields: {string.Join(", ", missingFields)}");
 
+            var dnsProblems = ValidateDnsSettings(config);
+            if (dnsProblems.Count > 0)
+                throw new ArgumentException($"ACME CA connector configuration is invalid: {string.Join(" ", dnsProblems)}");
+
             _logger.MethodExit();
             return Task.CompletedTask;
         }
@@ -303,155 +322,6 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
             _logger.MethodEntry();
             _logger.MethodExit();
             return new List<string> { DEFAULT_PRODUCT_ID };
-        }
-
-        /// <summary>
-        /// Synchronization not supported by ACME protocol as certificates are managed externally
-        /// </summary>
-        public Task Synchronize(
-            System.Collections.Concurrent.BlockingCollection<AnyCAPluginCertificate> blockingBuffer,
-            DateTime? lastSync,
-            bool fullSync,
-            CancellationToken cancelToken)
-        {
-            _logger.MethodEntry();
-            _logger.MethodEntry();
-            _logger.LogWarning("Certificate sync is not supported by standard ACME protocol");
-            _logger.MethodExit();
-            return Task.CompletedTask;
-        }
-
-
-
-        /// <summary>
-        /// Main certificate enrollment method using ACME protocol
-        /// </summary>
-        public async Task<EnrollmentResult> Enroll(
-            string csr,
-            string subject,
-            Dictionary<string, string[]> san,
-            EnrollmentProductInfo productInfo,
-            RequestFormat requestFormat,
-            EnrollmentType enrollmentType)
-        {
-            _logger.MethodEntry();
-
-            using var flow = new FlowLogger(_logger, $"Enroll:{subject ?? "<null-subject>"}");
-            HttpClient httpClient = null;
-            string orderIdentifier = null;
-
-            try
-            {
-                if (!_config.Enabled)
-                {
-                    flow.Fail("EnabledCheck", "CA connector is disabled");
-                    _logger.LogWarning("The CA is currently in the Disabled state. It must be Enabled to perform operations. Enrollment rejected.");
-                    return new EnrollmentResult
-                    {
-                        Status = (int)EndEntityStatus.FAILED,
-                        StatusMessage = $"CA connector is disabled. Enable it in the CA configuration to perform enrollments.\n\n{flow.GetSummary()}"
-                    };
-                }
-
-                flow.Step("ValidateInput", () =>
-                {
-                    if (string.IsNullOrWhiteSpace(csr))
-                        throw new ArgumentException("CSR cannot be null or empty", nameof(csr));
-                    if (string.IsNullOrWhiteSpace(subject))
-                        throw new ArgumentException("Subject cannot be null or empty", nameof(subject));
-                }, detail: subject);
-
-                csr = flow.Step("FormatCsr", () => FormatCsrToSingleLine(csr));
-
-                var config = flow.Step("LoadConfig", () => GetConfig(), detail: _config.DirectoryUrl);
-
-                httpClient = flow.Step("CreateHttpClient", () =>
-                {
-                    var handler = new LoggingHandler(new HttpClientHandler());
-                    var c = new HttpClient(handler);
-                    c.DefaultRequestHeaders.UserAgent.TryParseAdd(USER_AGENT);
-                    return c;
-                });
-
-                var (protocolClient, accountDetails, signer) = await flow.StepAsync("InitAcmeAccount",
-                    async () =>
-                    {
-                        var clientManager = new AcmeClientManager(_logger, config, httpClient);
-                        return await clientManager.CreateClientAsync();
-                    },
-                    detail: config.DirectoryUrl);
-
-                var acmeClient = flow.Step("CreateAcmeClient", () => new AcmeClient(_logger, config, httpClient, protocolClient.Directory,
-                    new Clients.Acme.Account(accountDetails, signer)));
-
-                var csrBytes = flow.Step("DecodeCsr", () => Convert.FromBase64String(csr));
-
-                var identifiers = flow.Step("ExtractDomainsFromCsr", () => ExtractDomainsFromCsr(csrBytes),
-                    detail: $"will be populated per-step");
-
-                var order = await flow.StepAsync("CreateOrder",
-                    async () => await acmeClient.CreateOrderAsync(identifiers, null),
-                    detail: $"{identifiers.Count} identifier(s)");
-
-                _logger.LogInformation("Order created. OrderUrl: {OrderUrl}, Status: {Status}",
-                    order.OrderUrl, order.Payload?.Status);
-
-                orderIdentifier = flow.Step("ExtractOrderIdentifier", () => ExtractOrderIdentifier(order.OrderUrl));
-
-                await ProcessAuthorizations(acmeClient, order, config, flow);
-
-                order = await flow.StepAsync("FinalizeOrder",
-                    async () => await acmeClient.FinalizeOrderAsync(order, csrBytes),
-                    detail: order.OrderUrl);
-
-                if (order.Payload?.Status == "valid" && !string.IsNullOrEmpty(order.Payload.Certificate))
-                {
-                    var certBytes = await flow.StepAsync("DownloadCertificate",
-                        async () => await acmeClient.GetCertificateAsync(order));
-
-                    var certPem = flow.Step("EncodeCertificateToPem", () => EncodeToPem(certBytes, "CERTIFICATE"),
-                        detail: $"{certBytes?.Length ?? 0} bytes");
-
-                    _logger.LogInformation("✅ Enrollment completed successfully. OrderUrl: {OrderUrl}, CARequestID: {OrderId}, Status: GENERATED",
-                        order.OrderUrl, orderIdentifier);
-
-                    return new EnrollmentResult
-                    {
-                        CARequestID = orderIdentifier,
-                        Certificate = certPem,
-                        Status = (int)EndEntityStatus.GENERATED,
-                        StatusMessage = $"Enrollment completed successfully for {subject}.\n\n{flow.GetSummary()}"
-                    };
-                }
-                else
-                {
-                    flow.Fail("CertificateNotReady", $"Order status: {order.Payload?.Status ?? "unknown"}");
-                    _logger.LogInformation("⏳ Order not valid yet — will be synced later. OrderUrl: {OrderUrl}, CARequestID: {OrderId}, Status: {Status}",
-                        order.OrderUrl, orderIdentifier, order.Payload?.Status);
-                    return new EnrollmentResult
-                    {
-                        CARequestID = orderIdentifier,
-                        Status = (int)EndEntityStatus.FAILED,
-                        StatusMessage = $"Could not retrieve order in allowed time (order status: {order.Payload?.Status ?? "unknown"}).\n\n{flow.GetSummary()}"
-                    };
-                }
-            }
-            catch (Exception ex)
-            {
-                var detail = DescribeException(ex);
-                _logger.LogError(ex, "❌ Enrollment failed for subject: {Subject}", subject);
-                return new EnrollmentResult
-                {
-                    CARequestID = orderIdentifier,
-                    Status = (int)EndEntityStatus.FAILED,
-                    StatusMessage = $"Enrollment failed: {detail}\n\n{flow.GetSummary()}"
-                };
-            }
-            finally
-            {
-                httpClient?.Dispose();
-                _logger.MethodExit();
-            }
         }
 
         /// <summary>
@@ -628,22 +498,79 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
         }
 
         /// <summary>
-        /// Processes ACME authorizations for domain validation
-        /// Currently hardcoded to use DNS-01 challenge with Google DNS provider
+        /// A challenge record this enrollment staged (or attempted to stage), so it can be
+        /// removed when the enrollment ends.
         /// </summary>
+        private sealed class StagedRecord
+        {
+            public StagedRecord(string domain, string recordName, IDomainValidator validator, string validatorLookupName = null)
+            {
+                Domain = domain;
+                RecordName = recordName;
+                Validator = validator;
+                ValidatorLookupName = validatorLookupName ?? domain;
+            }
+
+            public string Domain { get; }
+            public string RecordName { get; }
+            public IDomainValidator Validator { get; }
+
+            /// <summary>The name the validator was resolved on, so it can be resolved again after a restart.</summary>
+            public string ValidatorLookupName { get; }
+        }
+
         /// <summary>
-        /// Processes ACME authorizations with DNS verification before challenge submission
+        /// A staged challenge waiting to be verified and submitted.
         /// </summary>
-        private async Task ProcessAuthorizations(AcmeClient acmeClient, OrderDetails order, AcmeClientConfig config, FlowLogger flow)
+        private sealed class PendingChallenge
+        {
+            public Authorization Authorization { get; set; }
+            public Challenge Challenge { get; set; }
+            public Dns01ChallengeValidationDetails Validation { get; set; }
+            public IDomainValidator Validator { get; set; }
+            public string RecordName { get; set; }
+            public string Domain => Authorization.Identifier.Value;
+        }
+
+        /// <summary>
+        /// Stages a DNS-01 record for every pending authorization, confirms each record is visible
+        /// on the selected DNS servers, submits the challenges and waits until each one is valid.
+        /// Records are added to <paramref name="staged"/> as they are staged; the caller removes
+        /// them after the order is finalized, or on failure.
+        /// </summary>
+        private async Task ProcessAuthorizations(
+            AcmeClient acmeClient,
+            OrderDetails order,
+            AcmeClientConfig config,
+            EnrollmentSettings settings,
+            EnrollmentBudget budget,
+            FlowLogger flow,
+            List<StagedRecord> staged,
+            Action<StagedRecord> onStaged = null)
         {
             if (order?.Payload is not Order payload || payload.Authorizations == null)
             {
                 throw new InvalidOperationException("Missing or invalid authorization list in order payload.");
             }
 
-            var dnsVerifier = new DnsVerificationHelper(_logger, config.DnsVerificationServer);
-            var cnameResolver = new CnameResolver(_logger, config.DnsVerificationServer);
-            var pendingChallenges = new List<(Authorization authz, Challenge challenge, Dns01ChallengeValidationDetails validation, IDomainValidator validator, string recordName)>();
+            // One server list for CNAME resolution and TXT verification, chosen by
+            // DnsVerificationMode. A configured value that can't be used fails here; it never
+            // falls back to public resolvers silently.
+            DnsServerSelection selection;
+            try
+            {
+                selection = await DnsServerSelector.SelectAsync(settings.DnsVerificationMode, config.DnsVerificationServer, HostResolver);
+            }
+            catch (Exception ex)
+            {
+                flow.Fail("SelectDnsServers", DescribeException(ex));
+                throw;
+            }
+            flow.Step("SelectDnsServers", detail: $"{settings.DnsVerificationMode} - {selection.Description}");
+
+            var dnsVerifier = new DnsVerificationHelper(_logger, selection, settings.DnsVerificationAttempts, settings.DnsVerificationInterval, DnsQueryClient);
+            var cnameResolver = new CnameResolver(_logger, selection, DnsQueryClient);
+            var pendingChallenges = new List<PendingChallenge>();
 
             flow.Branch("StageDnsRecords");
             try
@@ -718,6 +645,12 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
                     _logger.LogInformation("Using domain validator: {ValidatorType} resolved on {LookupName} (record: {RecordName}, domain: {Domain}, delegated: {Delegated})",
                         domainValidator.GetType().Name, validatorLookupName, recordName, domain, isDelegated);
 
+                    // Track the record before staging: a validator may create the record and
+                    // then fail its own check, and the record must still be removed.
+                    var stagedRecord = new StagedRecord(domain, recordName, domainValidator, validatorLookupName);
+                    staged.Add(stagedRecord);
+                    onStaged?.Invoke(stagedRecord);
+
                     await flow.StepAsync($"StageValidation:{domain}",
                         async () =>
                         {
@@ -731,7 +664,14 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
                         },
                         detail: $"{recordName} via {domainValidator.GetType().Name}");
 
-                    pendingChallenges.Add((authz, challenge, validation, domainValidator, recordName));
+                    pendingChallenges.Add(new PendingChallenge
+                    {
+                        Authorization = authz,
+                        Challenge = challenge,
+                        Validation = validation,
+                        Validator = domainValidator,
+                        RecordName = recordName,
+                    });
                 }
             }
             finally
@@ -739,92 +679,169 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
                 flow.EndBranch();
             }
 
-            if (pendingChallenges.Count > 0 && config.DnsPropagationDelaySeconds > 0)
+            if (pendingChallenges.Count == 0)
+                return;
+
+            if (settings.InitialPropagationDelay > TimeSpan.Zero)
             {
                 await flow.StepAsync("InitialPropagationDelay",
-                    async () => await Task.Delay(TimeSpan.FromSeconds(config.DnsPropagationDelaySeconds)),
-                    detail: $"{config.DnsPropagationDelaySeconds}s");
+                    async () => await budget.DelayAsync(settings.InitialPropagationDelay, "InitialPropagationDelay"),
+                    detail: $"{settings.InitialPropagationDelay.TotalSeconds:0}s");
+            }
+            else
+            {
+                flow.Skip("InitialPropagationDelay", "0s");
             }
 
-            flow.Branch("VerifyAndSubmit");
+            flow.Branch("VerifyDnsRecords");
             try
             {
-                foreach (var (authz, challenge, validation, validator, recordName) in pendingChallenges)
+                foreach (var pending in pendingChallenges)
                 {
-                    var domain = authz.Identifier.Value;
-                    var validatorTypeName = validator.GetType().Name.ToLowerInvariant();
-                    bool isPrivateDnsProvider = validatorTypeName.Contains("rfc2136") || validatorTypeName.Contains("infoblox");
-
-                    if (isPrivateDnsProvider)
-                    {
-                        await flow.StepAsync($"PrivateDnsSettle:{domain}",
-                            async () => await Task.Delay(TimeSpan.FromSeconds(5)),
-                            detail: $"{validator.GetType().Name} - skipping public DNS check");
-                    }
-                    else
-                    {
-                        var authServers = await flow.StepAsync($"GetAuthoritativeDns:{domain}",
-                            async () => await dnsVerifier.GetAuthoritativeDnsServersAsync(recordName));
-
-                        if (!authServers.Any())
-                        {
-                            _logger.LogWarning("Could not find authoritative DNS servers for {RecordName}. This may indicate DNS delegation issues.", recordName);
-                        }
-
-                        var propagated = await flow.StepAsync($"AwaitDnsPropagation:{domain}",
-                            async () => await dnsVerifier.WaitForDnsPropagationAsync(
-                                recordName,
-                                validation.DnsRecordValue,
-                                minimumServers: 3),
-                            detail: $"{recordName} across {authServers.Count} authoritative server(s)");
-
-                        if (!propagated)
-                        {
-                            _logger.LogError("DNS record did not propagate to public DNS servers for {Domain}. " +
-                                "Possible causes: 1) DNS zone not properly delegated, 2) NS records not configured, 3) Zone is private not public. " +
-                                "Check that your domain registrar has NS records pointing to your authoritative nameservers.", domain);
-
-                            await flow.StepAsync($"FallbackDelay:{domain}",
-                                async () => await Task.Delay(TimeSpan.FromSeconds(60)),
-                                detail: "propagation not verified - 60s fallback; challenge will likely fail");
-                        }
-                        else
-                        {
-                            await flow.StepAsync($"PropagationSafetyBuffer:{domain}",
-                                async () => await Task.Delay(TimeSpan.FromSeconds(10)),
-                                detail: "10s buffer for ACME resolvers");
-                        }
-                    }
-
-                    await flow.StepAsync($"SubmitChallenge:{domain}",
-                        async () => await acmeClient.AnswerChallengeAsync(challenge),
-                        detail: $"{recordName}={validation.DnsRecordValue}");
+                    await VerifyChallengeRecord(dnsVerifier, selection, settings, budget, flow, pending);
                 }
             }
             finally
             {
                 flow.EndBranch();
             }
+
+            if (settings.PostVerificationDelay > TimeSpan.Zero)
+            {
+                await flow.StepAsync("PostVerificationDelay",
+                    async () => await budget.DelayAsync(settings.PostVerificationDelay, "PostVerificationDelay"),
+                    detail: $"{settings.PostVerificationDelay.TotalSeconds:0}s");
+            }
+
+            flow.Branch("SubmitChallenges");
+            try
+            {
+                // Submit every challenge first, then wait for each: the CA validates them in
+                // parallel, so the total wait is roughly the slowest challenge, not the sum.
+                var submitted = new List<(PendingChallenge Pending, Challenge Challenge)>();
+                foreach (var pending in pendingChallenges)
+                {
+                    var result = await flow.StepAsync($"SubmitChallenge:{pending.Domain}",
+                        async () => await acmeClient.AnswerChallengeAsync(pending.Challenge),
+                        detail: $"{pending.RecordName}={Abbreviate(pending.Validation.DnsRecordValue)}");
+                    submitted.Add((pending, result));
+                }
+
+                foreach (var (pending, challenge) in submitted)
+                {
+                    var domain = pending.Domain;
+                    await flow.StepAsync($"AwaitChallenge:{domain}",
+                        async () => await acmeClient.WaitForChallengeAsync(challenge, budget,
+                            (poll, status) => flow.Step($"ChallengeStatus:{domain}#{poll}", detail: status)),
+                        detail: $"up to {settings.ChallengePollingAttempts} x {settings.ChallengePollingInterval.TotalSeconds:0}s");
+                }
+            }
+            finally
+            {
+                flow.EndBranch();
+            }
+        }
+
+        /// <summary>
+        /// Waits until one challenge record is visible on the selected DNS servers. Fails the
+        /// enrollment if it never is, unless DnsVerificationFailureAction is Submit.
+        /// </summary>
+        private async Task VerifyChallengeRecord(
+            DnsVerificationHelper dnsVerifier,
+            DnsServerSelection selection,
+            EnrollmentSettings settings,
+            EnrollmentBudget budget,
+            FlowLogger flow,
+            PendingChallenge pending)
+        {
+            var domain = pending.Domain;
+            var recordName = pending.RecordName;
+
+            if (!selection.IsConfigured)
+            {
+                // Diagnostic only: helps spot delegation problems when public resolvers are used.
+                var authServers = await flow.StepAsync($"GetAuthoritativeDns:{domain}",
+                    async () => await dnsVerifier.GetAuthoritativeDnsServersAsync(recordName));
+                if (!authServers.Any())
+                {
+                    _logger.LogWarning("Could not find authoritative DNS servers for {RecordName}. This may indicate DNS delegation issues.", recordName);
+                }
+            }
+
+            var result = await dnsVerifier.WaitForTxtRecordAsync(
+                recordName,
+                pending.Validation.DnsRecordValue,
+                budget,
+                attempt => flow.Step($"DnsCheck:{domain}#{attempt.Number}", detail: attempt.Summary));
+
+            if (result.Succeeded)
+            {
+                flow.Step($"DnsVerified:{domain}", detail: $"{recordName} after {result.Attempts.Count} attempt(s)");
+                return;
+            }
+
+            var last = result.LastAttempt;
+            var reason = $"TXT record {recordName} was not visible on {last?.Summary ?? selection.Description} " +
+                         $"after {result.Attempts.Count} attempt(s) every {settings.DnsVerificationInterval.TotalSeconds:0}s.";
+
+            if (settings.DnsVerificationFailureAction == DnsVerificationFailureAction.Submit)
+            {
+                flow.Step($"DnsVerified:{domain}", detail: "NOT verified - submitting anyway (DnsVerificationFailureAction=Submit)");
+                _logger.LogWarning("{Reason} Submitting the challenge anyway because DnsVerificationFailureAction is Submit.", reason);
+                return;
+            }
+
+            flow.Fail($"DnsVerified:{domain}", reason);
+            _logger.LogError("{Reason} Check that the DNS provider plugin wrote the record to the zone these servers answer for, " +
+                "or increase DnsVerificationAttempts or DnsVerificationIntervalSeconds.", reason);
+            throw new InvalidOperationException(
+                $"{reason} The challenge was not submitted. Check that the record exists in the zone these servers answer for, " +
+                "or increase DnsVerificationAttempts or DnsVerificationIntervalSeconds. " +
+                "Set DnsVerificationFailureAction to Submit to submit unverified challenges.");
+        }
+
+        /// <summary>
+        /// Removes the challenge records this enrollment staged. Runs after the challenges are
+        /// final and the order is finalized, and on every failure path. A failure to remove one
+        /// record is logged and doesn't stop the others.
+        /// </summary>
+        private async Task CleanupStagedRecords(List<StagedRecord> staged, FlowLogger flow)
+        {
+            if (staged == null || staged.Count == 0)
+                return;
+
+            // A certificate for example.com and *.example.com stages two records at the same
+            // name; remove each name once per validator.
+            var unique = staged
+                .GroupBy(r => (r.Validator, Name: r.RecordName.ToLowerInvariant()))
+                .Select(g => g.First())
+                .ToList();
 
             flow.Branch("CleanupDnsRecords");
             try
             {
-                foreach (var (authz, challenge, validation, validator, recordName) in pendingChallenges)
+                foreach (var record in unique)
                 {
-                    var domain = authz.Identifier.Value;
                     try
                     {
-                        await validator.CleanupValidation(recordName, CancellationToken.None);
-                        flow.Step($"Cleanup:{domain}", detail: recordName);
+                        var result = await record.Validator.CleanupValidation(record.RecordName, CancellationToken.None);
+                        if (result != null && !result.Success)
+                        {
+                            flow.Fail($"Cleanup:{record.Domain}", result.ErrorMessage ?? "validator reported failure");
+                            _logger.LogWarning("DNS validator reported a failure cleaning up {RecordName} for {Domain}: {Error}",
+                                record.RecordName, record.Domain, result.ErrorMessage);
+                            continue;
+                        }
+
+                        flow.Step($"Cleanup:{record.Domain}", detail: record.RecordName);
                         _logger.LogInformation("Cleaned up DNS record {RecordName} for domain {Domain}",
-                            recordName, domain);
+                            record.RecordName, record.Domain);
                     }
                     catch (Exception ex)
                     {
-                        flow.Fail($"Cleanup:{domain}", DescribeException(ex));
+                        flow.Fail($"Cleanup:{record.Domain}", DescribeException(ex));
                         _logger.LogWarning(ex, "Failed to cleanup DNS record {RecordName} for domain {Domain}",
-                            recordName, domain);
-                        // Continue cleanup for other domains even if one fails
+                            record.RecordName, record.Domain);
                     }
                 }
             }
@@ -833,6 +850,10 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
                 flow.EndBranch();
             }
         }
+
+        /// <summary>Shortens a challenge value for logs.</summary>
+        private static string Abbreviate(string value) =>
+            string.IsNullOrEmpty(value) || value.Length <= 8 ? value : value.Substring(0, 8) + "…";
 
         /// <summary>
         /// Encodes binary data to PEM format with specified label
@@ -863,21 +884,6 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
             _logger.LogWarning("Certificate revocation is not supported by standard ACME protocol");
             _logger.MethodExit();
             return Task.FromResult((int)EndEntityStatus.FAILED);
-        }
-
-        /// <summary>
-        /// Individual certificate record retrieval not supported by standard ACME protocol
-        /// </summary>
-        public Task<AnyCAPluginCertificate> GetSingleRecord(string caRequestID)
-        {
-            _logger.MethodEntry();
-            _logger.LogWarning("Individual certificate record retrieval is not supported by standard ACME protocol");
-            _logger.MethodExit();
-            return Task.FromResult(new AnyCAPluginCertificate
-            {
-                CARequestID = caRequestID,
-                Status = (int)EndEntityStatus.FAILED
-            });
         }
 
         /// <summary>

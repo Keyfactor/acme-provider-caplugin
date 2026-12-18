@@ -1,0 +1,20 @@
+%%{init: {"flowchart": {"nodeSpacing": 40, "rankSpacing": 45}}}%%
+flowchart TD
+    S(["Challenge submitted.<br/>The CA looks up the TXT record."]) --> JW["Wait<br/>ChallengePollingIntervalSeconds,<br/>then ask the CA.<br/>Up to ChallengePollingAttempts<br/>polls in all."]
+    JW --> J{"④ CA says<br/>challenge valid?"}
+    J -- "pending" --> JW
+    J -- "invalid, or pending<br/>after the last poll" --> Y(["Enrollment fails<br/>with the CA's status"])
+    J -- "valid" --> K["⑤ Order polling, round 1<br/>every OrderPollingIntervalSeconds,<br/>up to OrderPollingAttempts,<br/>until the order is ready"]
+    K --> L["Finalize: send the CSR"]
+    L --> M["⑤ Order polling, round 2<br/>same two settings,<br/>until the certificate is issued"]
+    K -- "not ready in time" --> W(["Enrollment fails:<br/>order not ready"])
+    M -- "not issued in time" --> W
+    M -- "issued" --> N(["Download the certificate"])
+    N --> Z(["TXT record deleted.<br/>Also happens on every failure."])
+
+    classDef poll fill:#d6ecff,stroke:#1f6fb2,color:#000
+    classDef fail fill:#f8d7da,stroke:#a71d2a,color:#000
+    classDef done fill:#d4edda,stroke:#2e7d32,color:#000
+    class JW,J,K,M poll
+    class Y,W fail
+    class N,Z done

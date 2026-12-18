@@ -39,7 +39,7 @@
                 },
                 {
                     "name": "AccountStoragePath",
-                    "description": "Path for ACME account storage. Defaults to %APPDATA%\\AcmeAccounts on Windows or ./AcmeAccounts in containers."
+                    "description": "Path for ACME accounts and pending orders. Defaults to the KEYFACTOR_ACME_STORAGE_PATH environment variable if set, otherwise %APPDATA%\\AcmeAccounts on Windows or ./AcmeAccounts in containers. In Kubernetes, point this (or the environment variable) at a persistent volume, shared (ReadWriteMany) if the Gateway runs more than one replica."
                 },
                 {
                     "name": "DnsPropagationDelaySeconds",
@@ -87,7 +87,19 @@
                 },
                 {
                     "name": "EnrollmentTimeBudgetSeconds",
-                    "description": "Optional limit on the total time of one enrollment. When set, the enrollment fails with a message naming the step instead of being cut off by the caller's timeout (Command times out after 100 seconds). 0 (default) = no limit."
+                    "description": "Optional limit on the total time of one enrollment. When set, the enrollment fails with a message naming the step instead of being cut off by the caller's timeout (Command times out after 100 seconds). 0 (default) = no limit. Ignored while PendingAfterSeconds is on."
+                },
+                {
+                    "name": "PendingAfterSeconds",
+                    "description": "Seconds an enrollment waits for the CA before returning the request as pending. The order is saved and finished in the background, and the certificate is delivered by the next CA sync. Must be less than 100 (Command's timeout). Default 70. 0 = off: wait for the certificate, as before 2.1.0."
+                },
+                {
+                    "name": "PendingOrderTimeoutMinutes",
+                    "description": "Minutes a pending order may keep trying, counted from the enrollment. After that it is reported as failed. Default 60."
+                },
+                {
+                    "name": "PendingRetentionDays",
+                    "description": "Days a finished pending order stays in storage after it was delivered by sync. Default 7."
                 }
             ],
             "enrollment_config": [],

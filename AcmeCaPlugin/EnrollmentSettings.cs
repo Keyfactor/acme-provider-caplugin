@@ -52,6 +52,11 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
         public const int DefaultChallengePollingIntervalSeconds = 2;
         public const int DefaultOrderPollingAttempts = 30;
         public const int DefaultOrderPollingIntervalSeconds = 2;
+        public const int DefaultPendingAfterSeconds = 70;
+        public const int DefaultPendingOrderTimeoutMinutes = 60;
+        public const int DefaultPendingRetentionDays = 7;
+        /// <summary>Keyfactor Command's HttpClient timeout for a Gateway enrollment call.</summary>
+        public const int CommandEnrollTimeoutSeconds = 100;
 
         public DnsVerificationMode DnsVerificationMode { get; private set; } = DnsVerificationMode.Auto;
         public DnsVerificationFailureAction DnsVerificationFailureAction { get; private set; } = DnsVerificationFailureAction.Fail;
@@ -67,6 +72,18 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
 
         /// <summary>Total time allowed for one enrollment, or null for no limit.</summary>
         public TimeSpan? EnrollmentTimeBudget { get; private set; }
+
+        /// <summary>
+        /// How long Enroll works on an order before returning it as pending and finishing it in the
+        /// background; null when deferred issuance is off.
+        /// </summary>
+        public TimeSpan? PendingAfter { get; private set; } = TimeSpan.FromSeconds(DefaultPendingAfterSeconds);
+
+        /// <summary>How long a pending order may keep trying, counted from the enrollment.</summary>
+        public TimeSpan PendingOrderTimeout { get; private set; } = TimeSpan.FromMinutes(DefaultPendingOrderTimeoutMinutes);
+
+        /// <summary>How long a finished pending order stays in the store after it was first reported.</summary>
+        public TimeSpan PendingRetention { get; private set; } = TimeSpan.FromDays(DefaultPendingRetentionDays);
 
         /// <summary>
         /// Builds settings from the connector configuration. Invalid values are reported by
@@ -98,6 +115,13 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
 
             if (config.EnrollmentTimeBudgetSeconds is int budget && budget > 0)
                 s.EnrollmentTimeBudget = TimeSpan.FromSeconds(budget);
+
+            var pendingAfter = config.PendingAfterSeconds is int pa && pa >= 0 && pa < CommandEnrollTimeoutSeconds
+                ? pa
+                : DefaultPendingAfterSeconds;
+            s.PendingAfter = pendingAfter == 0 ? (TimeSpan?)null : TimeSpan.FromSeconds(pendingAfter);
+            s.PendingOrderTimeout = TimeSpan.FromMinutes(Positive(config.PendingOrderTimeoutMinutes, DefaultPendingOrderTimeoutMinutes));
+            s.PendingRetention = TimeSpan.FromDays(Positive(config.PendingRetentionDays, DefaultPendingRetentionDays));
 
             return s;
         }
@@ -136,6 +160,11 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
             RequireNonNegative(problems, nameof(AcmeClientConfig.ChallengePollingIntervalSeconds), config.ChallengePollingIntervalSeconds);
             RequireNonNegative(problems, nameof(AcmeClientConfig.OrderPollingIntervalSeconds), config.OrderPollingIntervalSeconds);
             RequireNonNegative(problems, nameof(AcmeClientConfig.EnrollmentTimeBudgetSeconds), config.EnrollmentTimeBudgetSeconds);
+            RequireNonNegative(problems, nameof(AcmeClientConfig.PendingAfterSeconds), config.PendingAfterSeconds);
+            if (config.PendingAfterSeconds is int after && after >= CommandEnrollTimeoutSeconds)
+                problems.Add($"{nameof(AcmeClientConfig.PendingAfterSeconds)} must be less than {CommandEnrollTimeoutSeconds}, Keyfactor Command's timeout for an enrollment call (got {after}). Use 0 to turn deferred issuance off.");
+            RequirePositive(problems, nameof(AcmeClientConfig.PendingOrderTimeoutMinutes), config.PendingOrderTimeoutMinutes);
+            RequirePositive(problems, nameof(AcmeClientConfig.PendingRetentionDays), config.PendingRetentionDays);
 
             return problems;
         }

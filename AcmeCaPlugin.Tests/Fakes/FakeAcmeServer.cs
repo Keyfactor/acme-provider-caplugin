@@ -43,6 +43,8 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Tests.Fakes
         /// branch.</summary>
         public int EmptyOrderStatusTimes = 0;
         public bool FailCertificate = false;
+        /// <summary>Body of the certificate download; defaults to placeholder bytes.</summary>
+        public byte[] CertificateBytes = null;
         public bool OmitFinalizeUrl = false;
         /// <summary>Number of times /new-order should reject the request with a badNonce error
         /// before succeeding, to exercise AcmeClient.PostWithNonceRetry's retry-on-badNonce loop.</summary>
@@ -285,7 +287,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Tests.Fakes
                     Write(ctx, 500, @"{""type"":""about:blank"",""detail"":""cert download failed""}");
                     return;
                 }
-                var bytes = Encoding.UTF8.GetBytes("fake-certificate-bytes");
+                var bytes = CertificateBytes ?? Encoding.UTF8.GetBytes("fake-certificate-bytes");
                 ctx.Response.ContentType = "application/pem-certificate-chain";
                 ctx.Response.StatusCode = 200;
                 ctx.Response.ContentLength64 = bytes.Length;

@@ -58,7 +58,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
     /// Keyfactor CA Plugin implementation for ACME (Automatic Certificate Management Environment) protocol
     /// Handles certificate enrollment via ACME-compliant Certificate Authorities like Let's Encrypt
     /// </summary>
-    public class AcmeCaPlugin : IAnyCAPlugin
+    public partial class AcmeCaPlugin : IAnyCAPlugin
     {
         private static readonly ILogger _logger = LogHandler.GetClassLogger<AcmeCaPlugin>();
         private IAnyCAPluginConfigProvider Config { get; set; }
@@ -114,6 +114,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
             }
 
             ValidateConfigForEnrollment(_config);
+            InitializePendingStore(_config);
 
             _logger.LogInformation("IDomainValidatorFactory available - domain validators will be resolved per-domain during enrollment");
 
@@ -324,178 +325,6 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
         }
 
         /// <summary>
-        /// Synchronization not supported by ACME protocol as certificates are managed externally
-        /// </summary>
-        public Task Synchronize(
-            System.Collections.Concurrent.BlockingCollection<AnyCAPluginCertificate> blockingBuffer,
-            DateTime? lastSync,
-            bool fullSync,
-            CancellationToken cancelToken)
-        {
-            _logger.MethodEntry();
-            _logger.MethodEntry();
-            _logger.LogWarning("Certificate sync is not supported by standard ACME protocol");
-            _logger.MethodExit();
-            return Task.CompletedTask;
-        }
-
-
-
-        /// <summary>
-        /// Main certificate enrollment method using ACME protocol
-        /// </summary>
-        public async Task<EnrollmentResult> Enroll(
-            string csr,
-            string subject,
-            Dictionary<string, string[]> san,
-            EnrollmentProductInfo productInfo,
-            RequestFormat requestFormat,
-            EnrollmentType enrollmentType)
-        {
-            _logger.MethodEntry();
-
-            var enrollClock = System.Diagnostics.Stopwatch.StartNew();
-            using var flow = new FlowLogger(_logger, $"Enroll:{subject ?? "<null-subject>"}");
-            HttpClient httpClient = null;
-            string orderIdentifier = null;
-
-            try
-            {
-                if (!_config.Enabled)
-                {
-                    flow.Fail("EnabledCheck", "CA connector is disabled");
-                    _logger.LogWarning("The CA is currently in the Disabled state. It must be Enabled to perform operations. Enrollment rejected.");
-                    return new EnrollmentResult
-                    {
-                        Status = (int)EndEntityStatus.FAILED,
-                        StatusMessage = $"CA connector is disabled. Enable it in the CA configuration to perform enrollments.\n\n{flow.GetSummary()}"
-                    };
-                }
-
-                flow.Step("ValidateInput", () =>
-                {
-                    if (string.IsNullOrWhiteSpace(csr))
-                        throw new ArgumentException("CSR cannot be null or empty", nameof(csr));
-                    if (string.IsNullOrWhiteSpace(subject))
-                        throw new ArgumentException("Subject cannot be null or empty", nameof(subject));
-                }, detail: subject);
-
-                csr = flow.Step("FormatCsr", () => FormatCsrToSingleLine(csr));
-
-                var config = flow.Step("LoadConfig", () => GetConfig(), detail: _config.DirectoryUrl);
-                var settings = EnrollmentSettings.FromConfig(config);
-                var budget = new EnrollmentBudget(settings.EnrollmentTimeBudget, enrollClock, DelayFunc);
-                if (settings.EnrollmentTimeBudget is TimeSpan limit)
-                    flow.Step("TimeBudget", detail: $"{limit.TotalSeconds:0}s");
-
-                httpClient = flow.Step("CreateHttpClient", () =>
-                {
-                    var handler = new LoggingHandler(new HttpClientHandler());
-                    var c = new HttpClient(handler);
-                    c.DefaultRequestHeaders.UserAgent.TryParseAdd(USER_AGENT);
-                    return c;
-                });
-
-                var (protocolClient, accountDetails, signer) = await flow.StepAsync("InitAcmeAccount",
-                    async () =>
-                    {
-                        var clientManager = new AcmeClientManager(_logger, config, httpClient);
-                        return await clientManager.CreateClientAsync();
-                    },
-                    detail: config.DirectoryUrl);
-
-                var acmeClient = flow.Step("CreateAcmeClient", () => new AcmeClient(_logger, config, httpClient, protocolClient.Directory,
-                    new Clients.Acme.Account(accountDetails, signer)));
-
-                var csrBytes = flow.Step("DecodeCsr", () => Convert.FromBase64String(csr));
-
-                var identifiers = flow.Step("ExtractDomainsFromCsr", () => ExtractDomainsFromCsr(csrBytes),
-                    detail: $"will be populated per-step");
-
-                var order = await flow.StepAsync("CreateOrder",
-                    async () => await acmeClient.CreateOrderAsync(identifiers, null),
-                    detail: $"{identifiers.Count} identifier(s)");
-
-                _logger.LogInformation("Order created. OrderUrl: {OrderUrl}, Status: {Status}",
-                    order.OrderUrl, order.Payload?.Status);
-
-                orderIdentifier = flow.Step("ExtractOrderIdentifier", () => ExtractOrderIdentifier(order.OrderUrl));
-
-                // Records stay in DNS until the challenges are final and the order is finalized,
-                // and are removed on every path, including failures.
-                var staged = new List<StagedRecord>();
-                try
-                {
-                    await ProcessAuthorizations(acmeClient, order, config, settings, budget, flow, staged);
-
-                    order = await flow.StepAsync("FinalizeOrder",
-                        async () => await acmeClient.FinalizeOrderAsync(order, csrBytes, budget),
-                        detail: order.OrderUrl);
-                }
-                finally
-                {
-                    await CleanupStagedRecords(staged, flow);
-                }
-
-                if (order.Payload?.Status == "valid" && !string.IsNullOrEmpty(order.Payload.Certificate))
-                {
-                    var certBytes = await flow.StepAsync("DownloadCertificate",
-                        async () => await acmeClient.GetCertificateAsync(order));
-
-                    var certPem = flow.Step("EncodeCertificateToPem", () => EncodeToPem(certBytes, "CERTIFICATE"),
-                        detail: $"{certBytes?.Length ?? 0} bytes");
-
-                    _logger.LogInformation("✅ Enrollment completed successfully. OrderUrl: {OrderUrl}, CARequestID: {OrderId}, Status: GENERATED",
-                        order.OrderUrl, orderIdentifier);
-
-                    return new EnrollmentResult
-                    {
-                        CARequestID = orderIdentifier,
-                        Certificate = certPem,
-                        Status = (int)EndEntityStatus.GENERATED,
-                        StatusMessage = $"Enrollment completed successfully for {subject}.\n\n{flow.GetSummary()}"
-                    };
-                }
-                else
-                {
-                    var status = order.Payload?.Status ?? "unknown";
-                    var waited = settings.OrderPollingAttempts * settings.OrderPollingInterval.TotalSeconds;
-                    flow.Fail("CertificateNotReady", $"Order status: {status}");
-                    // This plugin issues synchronously: Synchronize and GetSingleRecord are not
-                    // supported, so an order that isn't ready now will not be picked up later.
-                    _logger.LogWarning("Order not ready after waiting about {Seconds}s; the enrollment has failed and will not be retried automatically. OrderUrl: {OrderUrl}, CARequestID: {OrderId}, Status: {Status}",
-                        waited, order.OrderUrl, orderIdentifier, status);
-                    var reason = status == AcmeClient.OrderValid
-                        ? "The order is valid, but the CA did not return a certificate URL, so no certificate was retrieved."
-                        : $"The order was still '{status}' after waiting about {waited:0}s, so no certificate was issued.";
-                    return new EnrollmentResult
-                    {
-                        CARequestID = orderIdentifier,
-                        Status = (int)EndEntityStatus.FAILED,
-                        StatusMessage = $"{reason} " +
-                            $"Retry the enrollment, or increase OrderPollingAttempts or OrderPollingIntervalSeconds if the CA needs longer.\n\n{flow.GetSummary()}"
-                    };
-                }
-            }
-            catch (Exception ex)
-            {
-                var detail = DescribeException(ex);
-                _logger.LogError(ex, "❌ Enrollment failed for subject: {Subject}", subject);
-                return new EnrollmentResult
-                {
-                    CARequestID = orderIdentifier,
-                    Status = (int)EndEntityStatus.FAILED,
-                    StatusMessage = $"Enrollment failed: {detail}\n\n{flow.GetSummary()}"
-                };
-            }
-            finally
-            {
-                httpClient?.Dispose();
-                _logger.MethodExit();
-            }
-        }
-
-        /// <summary>
         /// Unwraps aggregate/inner exceptions and produces a concise, operator-friendly description.
         /// Prefers the innermost meaningful message; surfaces HTTP status where present; trims long bodies.
         /// </summary>
@@ -674,16 +503,20 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
         /// </summary>
         private sealed class StagedRecord
         {
-            public StagedRecord(string domain, string recordName, IDomainValidator validator)
+            public StagedRecord(string domain, string recordName, IDomainValidator validator, string validatorLookupName = null)
             {
                 Domain = domain;
                 RecordName = recordName;
                 Validator = validator;
+                ValidatorLookupName = validatorLookupName ?? domain;
             }
 
             public string Domain { get; }
             public string RecordName { get; }
             public IDomainValidator Validator { get; }
+
+            /// <summary>The name the validator was resolved on, so it can be resolved again after a restart.</summary>
+            public string ValidatorLookupName { get; }
         }
 
         /// <summary>
@@ -712,7 +545,8 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
             EnrollmentSettings settings,
             EnrollmentBudget budget,
             FlowLogger flow,
-            List<StagedRecord> staged)
+            List<StagedRecord> staged,
+            Action<StagedRecord> onStaged = null)
         {
             if (order?.Payload is not Order payload || payload.Authorizations == null)
             {
@@ -813,7 +647,9 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
 
                     // Track the record before staging: a validator may create the record and
                     // then fail its own check, and the record must still be removed.
-                    staged.Add(new StagedRecord(domain, recordName, domainValidator));
+                    var stagedRecord = new StagedRecord(domain, recordName, domainValidator, validatorLookupName);
+                    staged.Add(stagedRecord);
+                    onStaged?.Invoke(stagedRecord);
 
                     await flow.StepAsync($"StageValidation:{domain}",
                         async () =>
@@ -1048,21 +884,6 @@ namespace Keyfactor.Extensions.CAPlugin.Acme
             _logger.LogWarning("Certificate revocation is not supported by standard ACME protocol");
             _logger.MethodExit();
             return Task.FromResult((int)EndEntityStatus.FAILED);
-        }
-
-        /// <summary>
-        /// Individual certificate record retrieval not supported by standard ACME protocol
-        /// </summary>
-        public Task<AnyCAPluginCertificate> GetSingleRecord(string caRequestID)
-        {
-            _logger.MethodEntry();
-            _logger.LogWarning("Individual certificate record retrieval is not supported by standard ACME protocol");
-            _logger.MethodExit();
-            return Task.FromResult(new AnyCAPluginCertificate
-            {
-                CARequestID = caRequestID,
-                Status = (int)EndEntityStatus.FAILED
-            });
         }
 
         /// <summary>

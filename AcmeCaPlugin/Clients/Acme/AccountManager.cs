@@ -44,25 +44,9 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Clients.Acme
             _log = log;
             _passphrase = passphrase;
 
-            if (!string.IsNullOrWhiteSpace(storagePath))
-            {
-                // Use the explicitly configured path
-                _basePath = storagePath;
-            }
-            else
-            {
-                // Default: Use platform-appropriate path
-                var appDataPath = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-                if (string.IsNullOrEmpty(appDataPath))
-                {
-                    // In containers, APPDATA may not be set; use current directory
-                    _basePath = Path.Combine(Directory.GetCurrentDirectory(), "AcmeAccounts");
-                }
-                else
-                {
-                    _basePath = Path.Combine(appDataPath, "AcmeAccounts");
-                }
-            }
+            // The AccountStoragePath setting, then KEYFACTOR_ACME_STORAGE_PATH, then the platform
+            // default. Pending orders use the same root (see PluginStorage).
+            _basePath = Deferred.PluginStorage.ResolveBasePath(storagePath).Path;
 
             _log.LogDebug("Account storage path configured: {BasePath}", _basePath);
         }

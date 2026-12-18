@@ -351,7 +351,7 @@ namespace Keyfactor.Extensions.CAPlugin.Acme.Tests
             var staged = Activator.CreateInstance(typeof(System.Collections.Generic.List<>).MakeGenericType(
                 typeof(AcmeCaPlugin).GetNestedType("StagedRecord", BindingFlags.NonPublic)));
 
-            var task = (System.Threading.Tasks.Task)method.Invoke(plugin, new object[] { null, order, config, settings, EnrollmentBudget.Unlimited(), flow, staged });
+            var task = (System.Threading.Tasks.Task)method.Invoke(plugin, new object[] { null, order, config, settings, EnrollmentBudget.Unlimited(), flow, staged, null });
 
             await Assert.ThrowsAsync<InvalidOperationException>(() => task);
         }
